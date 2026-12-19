@@ -4,6 +4,7 @@ mod vmx;
 
 use alloc::{
     borrow::Cow,
+    boxed::Box,
     sync::{Arc, Weak},
     vec,
 };
@@ -106,7 +107,7 @@ struct Cpu {
 enum Endpoint {
     System,
     Vm(Arc<Vm>),
-    Vcpu(Cpu),
+    Vcpu(Box<Cpu>),
 }
 
 pub(super) struct Kvm;
@@ -179,7 +180,7 @@ impl Vm {
             return Err(Errno::EEXIST.into());
         }
         let fd = add_file_like(
-            Arc::new(Endpoint::Vcpu(Cpu {
+            Arc::new(Endpoint::Vcpu(Box::new(Cpu {
                 vm: vm.clone(),
                 state: Mutex::new(CpuState {
                     regs: Registers {
@@ -190,7 +191,7 @@ impl Vm {
                     flat_cs: false,
                 }),
                 run_page: Arc::new(GlobalPage::alloc_zero()?),
-            })),
+            }))),
             true,
         )?;
         state.has_vcpu = true;
