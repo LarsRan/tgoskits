@@ -1,0 +1,293 @@
+//! Intel VMX execution for the bounded KVM smoke guest.
+
+use core::ptr::NonNull;
+
+use ax_alloc::GlobalPage;
+use ax_cpu::{
+    PhysAddr,
+    paging::{EptEntry, EptFlags, EptMemoryType, PageTableEntry},
+    virtualization::{
+        Backend, ControlMemory, EptPointer, Exit, GuestXstate, PerCpu, StateMemory, Vcpu,
+        VcpuControlMemory, VmcsControl32, VmcsControl64, VmcsGuest16, VmcsGuest32, VmcsGuest64,
+        VmcsGuestNW, VmxControl, VmxControlMemory, VmxControls, VmxExitReason, XstateLayout,
+    },
+};
+use ax_hal::mem::{PAGE_SIZE_4K, virt_to_phys};
+
+use super::Registers;
+use crate::{Errno, StarryResult, sync::PreemptIrqSaveGuard};
+
+pub(super) fn available() -> bool {
+    Backend::detect() == Some(Backend::Vmx)
+}
+
+struct ControlPage(GlobalPage);
+
+impl ControlPage {
+    fn allocate(count: usize) -> StarryResult<Self> {
+        let mut pages = GlobalPage::alloc_contiguous(count, PAGE_SIZE_4K)?;
+        pages.zero();
+        Ok(Self(pages))
+    }
+}
+
+// SAFETY: GlobalPage retains exclusive, initialized contiguous RAM until drop.
+unsafe impl StateMemory for ControlPage {
+    fn virtual_address(&self) -> NonNull<u8> {
+        NonNull::new(self.0.as_ptr().cast_mut()).expect("allocated control page")
+    }
+
+    fn byte_len(&self) -> usize {
+        self.0.size()
+    }
+}
+
+// SAFETY: the direct-map address translates to the same retained write-back RAM.
+unsafe impl ControlMemory for ControlPage {
+    fn physical_address(&self) -> PhysAddr {
+        self.0.start_paddr(virt_to_phys)
+    }
+}
+
+pub(super) struct GuestExit {
+    pub(super) port: Option<u16>,
+    pub(super) rax: u64,
+    pub(super) rip: usize,
+}
+
+pub(super) fn run(memory: &GlobalPage, regs: &Registers) -> StarryResult<GuestExit> {
+    if !available() {
+        return Err(Errno::ENODEV.into());
+    }
+    let layout = {
+        let _pin = PreemptIrqSaveGuard::new();
+        // SAFETY: an initialized x86 kernel CPU is pinned throughout the read.
+        unsafe { XstateLayout::current() }
+    };
+    let count = layout.byte_len().div_ceil(PAGE_SIZE_4K);
+    let xstate = GuestXstate::new(
+        layout,
+        ControlPage::allocate(count)?,
+        ControlPage::allocate(count)?,
+    )
+    .map_err(|_| Errno::EIO)?;
+    let mut cpu = PerCpu::new(ControlPage::allocate(1)?).map_err(|_| Errno::ENODEV)?;
+    let controls = VmxControlMemory {
+        vmcs: ControlPage::allocate(1)?,
+        io_bitmap_a: ControlPage::allocate(1)?,
+        io_bitmap_b: ControlPage::allocate(1)?,
+        msr_bitmap: ControlPage::allocate(1)?,
+    };
+    let mut tables = [
+        ControlPage::allocate(1)?,
+        ControlPage::allocate(1)?,
+        ControlPage::allocate(1)?,
+        ControlPage::allocate(1)?,
+    ];
+    for index in 0..3 {
+        let next = tables[index + 1].physical_address();
+        write_entry(&mut tables[index], EptEntry::new_table(next));
+    }
+    write_entry(
+        &mut tables[3],
+        EptEntry::new_page(
+            memory.start_paddr(virt_to_phys),
+            (EptFlags::READ | EptFlags::EXECUTE).with_memory_type(EptMemoryType::WriteBack),
+            false,
+        ),
+    );
+
+    let _pin = PreemptIrqSaveGuard::new();
+    // SAFETY: the guard pins the host CPU and masks IRQs throughout all VMX
+    // transitions. There are no other VMX consumers on this Starry kernel.
+    // The VMCS, EPT tables, register storage and guest RAM outlive every entry.
+    // The caller admits only straight-line OUT/HLT code and EPT exposes only
+    // the guest's read-only RAM. I/O and MSR operations unconditionally exit.
+    unsafe {
+        ax_cpu::boot::authorize_vmx().map_err(|_| Errno::ENODEV)?;
+        let mut guest =
+            Vcpu::new(VcpuControlMemory::Vmx(controls), xstate).map_err(|_| Errno::EIO)?;
+        cpu.enable().map_err(|_| Errno::EIO)?;
+        let result = match guest.bind() {
+            Ok(()) => {
+                let result = run_bound(&mut guest, tables[0].physical_address(), regs);
+                guest
+                    .unbind()
+                    .expect("retire the exclusive VMCS before VMXOFF");
+                result
+            }
+            Err(error) => {
+                warn!("KVM VMCS bind failed: {error:?}");
+                Err(Errno::EIO.into())
+            }
+        };
+        cpu.disable().expect("retire the CPU's VMXON region");
+        result
+    }
+}
+
+fn write_entry(table: &mut ControlPage, entry: EptEntry) {
+    // SAFETY: the caller still owns an inactive, initialized EPT page. Slot
+    // zero is aligned and lies within it.
+    unsafe {
+        table
+            .virtual_address()
+            .cast::<EptEntry>()
+            .as_ptr()
+            .write(entry)
+    };
+}
+
+/// # Safety
+/// The vCPU must be bound on a pinned, IRQ-masked VMX CPU and the EPT tables
+/// must retain the validated read-only page until guest entry returns.
+unsafe fn run_bound(
+    guest: &mut Vcpu<ControlPage>,
+    root: PhysAddr,
+    regs: &Registers,
+) -> StarryResult<GuestExit> {
+    guest.registers_mut().rax = regs.general[0];
+    let controls = guest.vmx_controls_mut().expect("Intel vCPU");
+    // SAFETY: this is the live binding of the pinned VMX CPU.
+    if let Err(error) = unsafe { configure(controls, root, regs) } {
+        warn!("KVM VMCS setup failed: {error:?}");
+        return Err(Errno::EIO.into());
+    }
+    // SAFETY: the caller retains all mappings and the exclusive CPU interval.
+    let exit = match unsafe { guest.run() } {
+        Ok(Exit::Vmx(exit)) if !exit.entry_failure => exit,
+        result => {
+            warn!("KVM guest entry failed: {result:?}");
+            return Err(Errno::EIO.into());
+        }
+    };
+    let port = match exit.exit_reason {
+        Ok(VmxExitReason::IoInstruction) => {
+            let io = guest
+                .vmx_controls()
+                .expect("Intel vCPU")
+                .io_exit_info()
+                .map_err(|_| Errno::EIO)?;
+            if io.is_in || io.is_string || io.is_repeat || io.access_size != 1 {
+                return Err(Errno::EIO.into());
+            }
+            Some(io.port)
+        }
+        Ok(VmxExitReason::Hlt) => None,
+        reason => {
+            warn!("KVM unexpected VMX exit: {reason:?}");
+            return Err(Errno::EIO.into());
+        }
+    };
+    Ok(GuestExit {
+        port,
+        rax: guest.registers().rax,
+        rip: exit.guest_rip + exit.exit_instruction_length as usize,
+    })
+}
+
+#[derive(Debug)]
+enum SetupError {
+    Field,
+    Control,
+}
+
+/// # Safety
+/// The VMCS is bound to this pinned CPU and root owns a live EPT.
+unsafe fn configure(
+    controls: &mut VmxControls<ControlPage>,
+    root: PhysAddr,
+    regs: &Registers,
+) -> Result<(), SetupError> {
+    macro_rules! write {
+        ($field:expr, $value:expr) => {
+            controls
+                .write($field, $value)
+                .map_err(|_| SetupError::Field)?
+        };
+    }
+    macro_rules! segment {
+        ($selector:ident, $base:ident, $limit:ident, $rights:ident, $access:expr) => {{
+            write!(VmcsGuest16::$selector, 0);
+            write!(VmcsGuestNW::$base, 0);
+            write!(VmcsGuest32::$limit, 0xffff);
+            write!(VmcsGuest32::$rights, $access);
+        }};
+    }
+
+    for (control, required) in [
+        (VmxControl::PinBased, 0),
+        (VmxControl::Primary, (1 << 31) | (1 << 24) | (1 << 7)),
+        (VmxControl::Secondary, (1 << 1) | (1 << 7)),
+        (
+            VmxControl::Exit,
+            (1 << 9) | (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21),
+        ),
+        (VmxControl::Entry, (1 << 14) | (1 << 15)),
+    ] {
+        controls
+            .initialize_control(control, required, 0)
+            .map_err(|_| SetupError::Control)?;
+    }
+    // Explicitly reject a platform that cannot intercept both I/O and HLT or
+    // provide EPT and unrestricted real-mode execution.
+    let primary = controls
+        .read(VmcsControl32::PRIMARY_PROCBASED_EXEC_CONTROLS)
+        .map_err(|_| SetupError::Field)?;
+    let secondary = controls
+        .read(VmcsControl32::SECONDARY_PROCBASED_EXEC_CONTROLS)
+        .map_err(|_| SetupError::Field)?;
+    if primary & ((1 << 31) | (1 << 24) | (1 << 7)) != (1 << 31) | (1 << 24) | (1 << 7)
+        || secondary & 0x82 != 0x82
+    {
+        return Err(SetupError::Control);
+    }
+
+    segment!(CS_SELECTOR, CS_BASE, CS_LIMIT, CS_ACCESS_RIGHTS, 0x9b);
+    segment!(SS_SELECTOR, SS_BASE, SS_LIMIT, SS_ACCESS_RIGHTS, 0x93);
+    segment!(DS_SELECTOR, DS_BASE, DS_LIMIT, DS_ACCESS_RIGHTS, 0x93);
+    segment!(ES_SELECTOR, ES_BASE, ES_LIMIT, ES_ACCESS_RIGHTS, 0x93);
+    segment!(FS_SELECTOR, FS_BASE, FS_LIMIT, FS_ACCESS_RIGHTS, 0x93);
+    segment!(GS_SELECTOR, GS_BASE, GS_LIMIT, GS_ACCESS_RIGHTS, 0x93);
+    segment!(TR_SELECTOR, TR_BASE, TR_LIMIT, TR_ACCESS_RIGHTS, 0x8b);
+    segment!(
+        LDTR_SELECTOR,
+        LDTR_BASE,
+        LDTR_LIMIT,
+        LDTR_ACCESS_RIGHTS,
+        0x82
+    );
+    // SAFETY: setup executes on a bound CPU with VMX and PAT enabled.
+    let (cr0, cr4, pat) = unsafe { (read_msr(0x486), read_msr(0x488), read_msr(0x277)) };
+    write!(
+        VmcsGuestNW::CR0,
+        ((cr0 | 0x10) & !((1 << 0) | (1 << 31))) as usize
+    );
+    write!(VmcsGuestNW::CR4, cr4 as usize);
+    write!(VmcsGuestNW::RIP, regs.rip as usize);
+    write!(VmcsGuestNW::RFLAGS, regs.rflags as usize);
+    write!(VmcsGuestNW::DR7, 0x400);
+    write!(VmcsGuest32::GDTR_LIMIT, 0xffff);
+    write!(VmcsGuest32::IDTR_LIMIT, 0xffff);
+    write!(VmcsGuest64::LINK_PTR, u64::MAX);
+    write!(VmcsGuest64::IA32_PAT, pat);
+    write!(VmcsGuest64::IA32_EFER, 0);
+    // SAFETY: configure runs on the bound VMX CPU and retains the aligned EPT.
+    let ept =
+        unsafe { EptPointer::for_current_cpu(root, false) }.map_err(|_| SetupError::Control)?;
+    write!(VmcsControl64::EPTP, ept.bits());
+    Ok(())
+}
+
+/// # Safety
+/// The current CPU must implement the requested MSR at CPL0.
+unsafe fn read_msr(index: u32) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: each call uses a platform-validated VMX capability or PAT MSR.
+    unsafe {
+        core::arch::asm!("rdmsr", in("ecx") index, out("eax") lo, out("edx") hi,
+                             options(nomem, nostack, preserves_flags))
+    };
+    (u64::from(hi) << 32) | u64::from(lo)
+}

@@ -19,6 +19,8 @@ mod fb;
 pub mod ion;
 mod irq_service;
 mod kmsg;
+#[cfg(all(feature = "kvm-smoke", target_arch = "x86_64", target_os = "none"))]
+mod kvm;
 #[cfg(feature = "k230-kpu")]
 mod kpu;
 #[cfg(feature = "dev-log")]
@@ -125,7 +127,9 @@ type MemoryDevice = (&'static str, DeviceId, Arc<dyn DeviceDriver>);
 type BlockNode = (String, DeviceId, Arc<dyn BlockDeviceDriver>);
 
 pub(crate) fn new_devfs(root_mount_device: u64) -> VfsResult<Filesystem> {
-    let memory_devices: [MemoryDevice; 5] = [
+    let memory_devices: Vec<MemoryDevice> = alloc::vec![
+        #[cfg(all(feature = "kvm-smoke", target_arch = "x86_64", target_os = "none"))]
+        ("kvm", DeviceId::new(10, 232), Arc::new(kvm::Kvm)),
         ("null", DeviceId::new(1, 3), Arc::new(Null)),
         ("zero", DeviceId::new(1, 5), Arc::new(Zero)),
         ("full", DeviceId::new(1, 7), Arc::new(Full)),
