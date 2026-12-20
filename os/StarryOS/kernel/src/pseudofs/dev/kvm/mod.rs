@@ -1,5 +1,7 @@
 //! The experimental, single-page Intel KVM userspace path.
 
+mod irqchip;
+mod pit;
 mod vmx;
 
 use alloc::{
@@ -11,17 +13,21 @@ use alloc::{
 use core::sync::atomic::{AtomicU8, Ordering};
 
 use ax_alloc::GlobalPage;
-use ax_hal::mem::{PAGE_SIZE_4K, virt_to_phys};
+use ax_hal::{
+    mem::{PAGE_SIZE_4K, VirtAddr, virt_to_phys},
+    paging::MappingFlags,
+};
 use axfs_ng_vfs::{VfsError, VfsResult};
 use axpoll::{IoEvents, Pollable};
 use bytemuck::{Pod, Zeroable};
 use linux_raw_sys::general::O_RDWR;
 
+use self::{irqchip::IrqChip, pit::Pit};
 use crate::{
     Errno, StarryResult,
     device::{DeviceDriver, DeviceOpenAction},
     file::{FileLike, add_file_like},
-    mm::{SharedMapping, VmMutPtr, VmPtr, vm_load, vm_write_slice},
+    mm::{AddressSpaceId, SharedMapping, VmMutPtr, VmPtr, vm_load, vm_write_slice},
     sync::Mutex,
     task::{ProcessData, UserTaskRef},
 };
@@ -34,12 +40,16 @@ const GET_VCPU_MMAP_SIZE: u32 = 0xae04;
 const CREATE_VCPU: u32 = 0xae41;
 const SET_USER_MEMORY_REGION: u32 = 0x4020_ae46;
 const SET_TSS_ADDR: u32 = 0xae47;
+const CREATE_IRQCHIP: u32 = 0xae60;
+const IRQ_LINE: u32 = 0x4008_ae61;
+const CREATE_PIT2: u32 = 0x4040_ae77;
 const RUN: u32 = 0xae80;
 const GET_REGS: u32 = 0x8090_ae81;
 const SET_REGS: u32 = 0x4090_ae82;
 const GET_SREGS: u32 = 0x8138_ae83;
 const SET_SREGS: u32 = 0x4138_ae84;
 const RUN_DATA: usize = 256;
+const MAX_RAM_BYTES: usize = 512 * 1024 * 1024;
 const CAP_HLT: usize = 1;
 const CAP_SET_TSS_ADDR: usize = 4;
 const TSS_REGION_SIZE: usize = 3 * PAGE_SIZE_4K;
@@ -53,6 +63,13 @@ struct MemoryRegion {
     guest_phys_addr: u64,
     memory_size: u64,
     userspace_addr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct IrqLine {
+    gsi: u32,
+    level: u32,
 }
 
 #[repr(C)]
@@ -93,10 +110,19 @@ struct Vm {
     state: Mutex<VmState>,
 }
 
+#[derive(Clone, Copy)]
+struct RamSlot {
+    address_space: AddressSpaceId,
+    userspace_addr: usize,
+    size: usize,
+}
+
 struct VmState {
-    page: Option<Arc<GlobalPage>>,
+    ram: Option<RamSlot>,
     has_vcpu: bool,
     tss_address: Option<usize>,
+    irqchip: Option<Arc<IrqChip>>,
+    pit: Option<Arc<Pit>>,
 }
 
 struct CpuState {
@@ -158,13 +184,47 @@ impl Vm {
         }
     }
 
+    fn create_irqchip(&self) -> StarryResult<usize> {
+        let mut state = self.state.lock();
+        if state.irqchip.is_some() || state.has_vcpu {
+            return Err(Errno::EEXIST.into());
+        }
+        state.irqchip = Some(Arc::new(IrqChip::new()));
+        Ok(0)
+    }
+
+    fn set_irq_line(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
+        let line = (arg as *const IrqLine).vm_read(current)?;
+        if line.level > 1 {
+            return Err(Errno::EINVAL.into());
+        }
+        let irqchip = self.state.lock().irqchip.clone().ok_or(Errno::ENXIO)?;
+        irqchip.set_line(line.gsi as usize, line.level == 1)?;
+        Ok(0)
+    }
+
+    fn create_pit(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
+        let config = vm_load(current, arg as *const u32, 16)?;
+        if config.iter().any(|&value| value != 0) {
+            return Err(Errno::EINVAL.into());
+        }
+        let mut state = self.state.lock();
+        if state.pit.is_some() {
+            return Err(Errno::EEXIST.into());
+        }
+        let irqchip = state.irqchip.as_ref().ok_or(Errno::ENXIO)?;
+        let pit = Pit::new(irqchip);
+        state.pit = Some(Arc::new(pit));
+        Ok(0)
+    }
+
     fn set_tss_address(&self, address: usize) -> StarryResult<usize> {
         if !address.is_multiple_of(PAGE_SIZE_4K) || address > TSS_ADDRESS_LIMIT {
             return Err(Errno::EINVAL.into());
         }
         let mut state = self.state.lock();
-        // Slot zero starts at GPA zero and currently occupies one page.
-        if address < PAGE_SIZE_4K && state.page.is_some() {
+        // Slot zero starts at GPA zero.
+        if state.ram.is_some_and(|slot| address < slot.size) {
             return Err(Errno::EINVAL.into());
         }
         // With unrestricted guest mode the processor retains the guest TR in
@@ -175,27 +235,48 @@ impl Vm {
 
     fn memory_region(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
         let region = (arg as *const MemoryRegion).vm_read(current)?;
-        if region.slot != 0
-            || region.flags != 0
-            || region.guest_phys_addr != 0
-            || region.memory_size != PAGE_SIZE_4K as u64
-            || !region.userspace_addr.is_multiple_of(PAGE_SIZE_4K as u64)
+        if region.slot != 0 || region.flags != 0 || region.guest_phys_addr != 0 {
+            return Err(Errno::EINVAL.into());
+        }
+        let size = region.memory_size as usize;
+        if size == 0 {
+            self.state.lock().ram = None;
+            return Ok(0);
+        }
+        let userspace_addr = region.userspace_addr as usize;
+        if size > MAX_RAM_BYTES
+            || !size.is_multiple_of(PAGE_SIZE_4K)
+            || !userspace_addr.is_multiple_of(PAGE_SIZE_4K)
+            || userspace_addr.checked_add(size).is_none()
         {
             return Err(Errno::EINVAL.into());
         }
-        // The prototype snapshots a single read-only guest page. No page in the
-        // callers' address space is lent to VMX or retained after this copy.
-        let bytes = vm_load(current, region.userspace_addr as *const u8, PAGE_SIZE_4K)?;
-        let mut page = GlobalPage::alloc()?;
-        page.as_slice_mut().copy_from_slice(&bytes);
+        let pin = current
+            .as_thread()
+            .proc_data
+            .pin_aspace()
+            .map_err(|_| Errno::EFAULT)?;
+        if !pin.lock().can_access_range(
+            VirtAddr::from(userspace_addr),
+            size,
+            MappingFlags::USER | MappingFlags::READ | MappingFlags::WRITE,
+        ) {
+            return Err(Errno::EFAULT.into());
+        }
+        let slot = RamSlot {
+            address_space: pin.id(),
+            userspace_addr,
+            size,
+        };
         let mut state = self.state.lock();
-        if state
-            .tss_address
-            .is_some_and(|address| address < PAGE_SIZE_4K)
+        if state.tss_address.is_some_and(|address| address < slot.size)
+            || state.ram.is_some_and(|previous| {
+                previous.size != slot.size || previous.userspace_addr != slot.userspace_addr
+            })
         {
             return Err(Errno::EINVAL.into());
         }
-        state.page = Some(Arc::new(page));
+        state.ram = Some(slot);
         Ok(0)
     }
 
@@ -228,16 +309,39 @@ impl Vm {
 }
 
 impl Cpu {
-    fn run(&self) -> StarryResult<usize> {
+    fn run(&self, current: &UserTaskRef) -> StarryResult<usize> {
         let mut state = self.state.lock();
-        let page = self.vm.state.lock().page.clone().ok_or(Errno::EINVAL)?;
-        let rip = state.regs.rip as usize;
-        if !state.flat_cs
-            || !matches!(
-                page.as_slice().get(rip..).unwrap_or_default(),
-                [0xb0, _, 0xe6, _, 0xf4, ..] | [0xf4, ..]
+        let (ram, irqchip, pit) = {
+            let vm = self.vm.state.lock();
+            (
+                vm.ram.ok_or(Errno::EINVAL)?,
+                vm.irqchip.clone(),
+                vm.pit.clone(),
             )
-        {
+        };
+        let rip = state.regs.rip as usize;
+        if !state.flat_cs || rip > u16::MAX as usize || rip >= ram.size {
+            return Err(Errno::EOPNOTSUPP.into());
+        }
+        let pin = current
+            .as_thread()
+            .proc_data
+            .pin_aspace()
+            .map_err(|_| Errno::EFAULT)?;
+        if pin.id() != ram.address_space {
+            return Err(Errno::EIO.into());
+        }
+        // lkvm registers RAM before it fills it. Copy and validate the code
+        // page on RUN, then use only the immutable kernel copy for VMX entry.
+        let gpa = rip & !(PAGE_SIZE_4K - 1);
+        let bytes = vm_load(
+            current,
+            (ram.userspace_addr + gpa) as *const u8,
+            PAGE_SIZE_4K,
+        )?;
+        let mut page = GlobalPage::alloc()?;
+        page.as_slice_mut().copy_from_slice(&bytes);
+        if !valid_smoke_program(&bytes[rip - gpa..], irqchip.is_some(), pit.is_some()) {
             return Err(Errno::EOPNOTSUPP.into());
         }
         let run = self.run_page.as_ptr();
@@ -248,9 +352,38 @@ impl Cpu {
         {
             return Err(Errno::EINTR.into());
         }
-        let exit = vmx::run(&page, &state.regs)?;
-        state.regs.rip = exit.rip as u64;
-        state.regs.general[0] = exit.rax;
+        let exit = loop {
+            let exit = vmx::run(&page, gpa, &state.regs)?;
+            state.regs.rip = exit.rip as u64;
+            state.regs.general[0] = exit.rax;
+            let Some((port, input)) = exit.port else {
+                break exit;
+            };
+            let read = if let Some(chip) = irqchip.as_ref().filter(|_| IrqChip::contains_port(port))
+            {
+                if input {
+                    Some(chip.read_port(port)?)
+                } else {
+                    chip.write_port(port, exit.rax as u8)?;
+                    None
+                }
+            } else if let Some(pit) = pit.as_ref().filter(|_| Pit::contains_port(port)) {
+                if input {
+                    Some(pit.read_port(port)?)
+                } else {
+                    pit.write_port(port, exit.rax as u8)?;
+                    None
+                }
+            } else {
+                if input {
+                    return Err(Errno::EIO.into());
+                }
+                break exit;
+            };
+            if let Some(data) = read {
+                state.regs.general[0] = (exit.rax & !0xff) | u64::from(data);
+            }
+        };
         // Only this vCPU's lock permits kernel writes. The page is initialized
         // for its lifetime and may have userspace aliases, so access it through
         // atomic bytes, never a Rust mutable slice.
@@ -263,7 +396,7 @@ impl Cpu {
                 }
             }
         };
-        let reason = if let Some(port) = exit.port {
+        let reason = if let Some((port, _)) = exit.port {
             write(32, &[1, 1]);
             write(34, &port.to_le_bytes());
             write(36, &1u32.to_le_bytes());
@@ -276,6 +409,26 @@ impl Cpu {
         write(8, &reason.to_le_bytes());
         Ok(0)
     }
+}
+
+// Validate the entire remaining straight-line program before VMX entry.
+// With no branches or guest memory writes, the interrupt-masked run can
+// execute at most this many bounded instructions before HLT.
+fn valid_smoke_program(mut code: &[u8], irqchip: bool, pit: bool) -> bool {
+    for _ in 0..16 {
+        code = match code {
+            [0xf4, ..] => return true,
+            [0xb0 | 0xe6, _, rest @ ..] => rest,
+            [0xe4, port, rest @ ..]
+                if (irqchip && IrqChip::contains_port(u16::from(*port)))
+                    || (pit && Pit::contains_port(u16::from(*port))) =>
+            {
+                rest
+            }
+            _ => return false,
+        };
+    }
+    false
 }
 
 impl Pollable for Endpoint {
@@ -330,9 +483,11 @@ impl FileLike for Endpoint {
                     Arc::new(Self::Vm(Arc::new(Vm {
                         owner: Arc::downgrade(&current.as_thread().proc_data),
                         state: Mutex::new(VmState {
-                            page: None,
+                            ram: None,
                             has_vcpu: false,
                             tss_address: None,
+                            irqchip: None,
+                            pit: None,
                         }),
                     }))),
                     true,
@@ -343,6 +498,9 @@ impl FileLike for Endpoint {
             Self::Vm(vm) => {
                 vm.check_owner(current)?;
                 match cmd {
+                    CREATE_IRQCHIP => vm.create_irqchip(),
+                    IRQ_LINE => vm.set_irq_line(current, arg),
+                    CREATE_PIT2 => vm.create_pit(current, arg),
                     SET_TSS_ADDR => vm.set_tss_address(arg),
                     SET_USER_MEMORY_REGION => vm.memory_region(current, arg),
                     CREATE_VCPU => Vm::create_cpu(vm, arg),
@@ -378,7 +536,7 @@ impl FileLike for Endpoint {
                         cpu.state.lock().flat_cs = true;
                         Ok(0)
                     }
-                    RUN => cpu.run(),
+                    RUN => cpu.run(current),
                     _ => Err(Errno::ENOTTY.into()),
                 }
             }

@@ -50,12 +50,16 @@ unsafe impl ControlMemory for ControlPage {
 }
 
 pub(super) struct GuestExit {
-    pub(super) port: Option<u16>,
+    pub(super) port: Option<(u16, bool)>,
     pub(super) rax: u64,
     pub(super) rip: usize,
 }
 
-pub(super) fn run(memory: &GlobalPage, regs: &Registers) -> StarryResult<GuestExit> {
+pub(super) fn run(
+    memory: &GlobalPage,
+    code_gpa: usize,
+    regs: &Registers,
+) -> StarryResult<GuestExit> {
     if !available() {
         return Err(Errno::ENODEV.into());
     }
@@ -86,10 +90,11 @@ pub(super) fn run(memory: &GlobalPage, regs: &Registers) -> StarryResult<GuestEx
     ];
     for index in 0..3 {
         let next = tables[index + 1].physical_address();
-        write_entry(&mut tables[index], EptEntry::new_table(next));
+        write_entry(&mut tables[index], 0, EptEntry::new_table(next));
     }
     write_entry(
         &mut tables[3],
+        code_gpa / PAGE_SIZE_4K,
         EptEntry::new_page(
             memory.start_paddr(virt_to_phys),
             (EptFlags::READ | EptFlags::EXECUTE).with_memory_type(EptMemoryType::WriteBack),
@@ -126,14 +131,15 @@ pub(super) fn run(memory: &GlobalPage, regs: &Registers) -> StarryResult<GuestEx
     }
 }
 
-fn write_entry(table: &mut ControlPage, entry: EptEntry) {
-    // SAFETY: the caller still owns an inactive, initialized EPT page. Slot
-    // zero is aligned and lies within it.
+fn write_entry(table: &mut ControlPage, index: usize, entry: EptEntry) {
+    assert!(index < PAGE_SIZE_4K / core::mem::size_of::<EptEntry>());
+    // SAFETY: the caller owns an inactive, aligned EPT page and the slot is in bounds.
     unsafe {
         table
             .virtual_address()
             .cast::<EptEntry>()
             .as_ptr()
+            .add(index)
             .write(entry)
     };
 }
@@ -168,10 +174,10 @@ unsafe fn run_bound(
                 .expect("Intel vCPU")
                 .io_exit_info()
                 .map_err(|_| Errno::EIO)?;
-            if io.is_in || io.is_string || io.is_repeat || io.access_size != 1 {
+            if io.is_string || io.is_repeat || io.access_size != 1 {
                 return Err(Errno::EIO.into());
             }
-            Some(io.port)
+            Some((io.port, io.is_in))
         }
         Ok(VmxExitReason::Hlt) => None,
         reason => {

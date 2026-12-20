@@ -135,15 +135,20 @@ impl PicCore {
         }
     }
 
-    fn claim_irq(&mut self, irq: u8) -> Option<PicInterruptClaim> {
+    fn latch_irq(&mut self, irq: u8) {
         if irq < 8 {
             self.master.pulse(irq);
         } else if irq < 16 {
             self.slave.pulse(irq - 8);
             self.master.pulse(CASCADE_IRQ);
-        } else {
+        }
+    }
+
+    fn claim_irq(&mut self, irq: u8) -> Option<PicInterruptClaim> {
+        if irq >= 16 {
             return None;
         }
+        self.latch_irq(irq);
         self.claim_pending_interrupt()
     }
 
@@ -252,6 +257,11 @@ impl EmulatedPic {
     /// was already present in the IRR deliverable without another source edge.
     pub fn next_interrupt(&self) -> Option<u8> {
         self.claim_pending_interrupt().map(|claim| claim.vector())
+    }
+
+    /// Latches a legacy interrupt edge without acknowledging the request.
+    pub fn latch_irq(&self, irq: u8) {
+        self.state.lock_irqsave().latch_irq(irq);
     }
 
     /// Latches one legacy IRQ edge and claims an immediately deliverable interrupt.

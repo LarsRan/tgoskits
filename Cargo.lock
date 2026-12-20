@@ -7966,6 +7966,7 @@ dependencies = [
  "ax-runtime",
  "ax-std",
  "ax-sync",
+ "ax-task",
  "ax-tracepoint",
  "axbacktrace",
  "axfs-backends",
@@ -8036,6 +8037,7 @@ dependencies = [
  "uluru",
  "usb-serial",
  "x86",
+ "x86_vlapic",
  "xmas-elf",
  "zerocopy",
 ]
