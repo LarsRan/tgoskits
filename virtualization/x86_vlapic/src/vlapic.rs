@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use core::ptr::NonNull;
+use core::{cell::Cell, marker::PhantomData};
 
 use bit::BitIndex;
 use tock_registers::interfaces::{ReadWriteable, Readable, Writeable};
@@ -52,12 +52,6 @@ const APIC_VERSION_MAX_LVT_ENTRIES: u32 = 6 << 16;
 
 /// Virtual-APIC Registers.
 pub struct VirtualApicRegs<H: X86VlapicHostOps> {
-    /// The virtual-APIC page is a 4-KByte region of memory
-    /// that the processor uses to virtualize certain accesses to APIC registers and to manage virtual interrupts.
-    /// The physical address of the virtual-APIC page is the virtual-APIC address,
-    /// a 64-bit VM-execution control field in the VMCS (see Section 25.6.8).
-    virtual_lapic: NonNull<LocalAPICRegs>,
-
     /// Todo: distinguish between APIC ID and vCPU ID.
     vapic_id: u32,
     esr_pending: ErrorStatusRegisterLocal,
@@ -77,20 +71,30 @@ pub struct VirtualApicRegs<H: X86VlapicHostOps> {
     /// Copies of some registers in the virtual APIC page,
     /// to maintain a coherent snapshot of the register (e.g. lvt_last)
     lvt_last: LocalVectorTable,
+    /// The virtual-APIC page is a 4-KByte region of memory
+    /// that the processor uses to virtualize certain accesses to APIC registers and to manage virtual interrupts.
+    /// The physical address of the virtual-APIC page is the virtual-APIC address,
+    /// a 64-bit VM-execution control field in the VMCS (see Section 25.6.8).
     apic_page: PhysFrame<H>,
+    // Register access is serialized by the owner of this vCPU.
+    not_sync: PhantomData<Cell<()>>,
 }
 
 impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
     /// Create new virtual-APIC registers by allocating a 4-KByte page for the virtual-APIC page.
-    pub fn new(runtime: H::Runtime, vm_id: X86VmId, vcpu_id: X86VcpuId) -> Self {
-        let apic_frame = PhysFrame::<H>::alloc_zero().expect("allocate virtual-APIC page failed");
+    pub fn try_new(
+        runtime: H::Runtime,
+        vm_id: X86VmId,
+        vcpu_id: X86VcpuId,
+    ) -> X86VlapicResult<Self> {
+        let apic_frame = PhysFrame::<H>::alloc_zero()?;
         let regs = Self {
             // virtual-APIC ID is the same as the VCPU ID.
             vapic_id: vcpu_id as _,
             esr_pending: ErrorStatusRegisterLocal::new(0),
             esr_firing: 0,
-            virtual_lapic: NonNull::new(apic_frame.as_mut_ptr().cast()).unwrap(),
             apic_page: apic_frame,
+            not_sync: PhantomData,
             svr_last: SpuriousInterruptVectorRegisterLocal::new(RESET_SPURIOUS_INTERRUPT_VECTOR),
             lvt_last: LocalVectorTable::default(),
             isrv: 0,
@@ -106,11 +110,13 @@ impl<H: X86VlapicHostOps> VirtualApicRegs<H> {
         regs.regs()
             .VERSION
             .set(APIC_VERSION_INTEGRATED | APIC_VERSION_MAX_LVT_ENTRIES);
-        regs
+        Ok(regs)
     }
 
-    const fn regs(&self) -> &LocalAPICRegs {
-        unsafe { self.virtual_lapic.as_ref() }
+    fn regs(&self) -> &LocalAPICRegs {
+        // SAFETY: this model owns the initialized, aligned APIC page for its
+        // lifetime. The active run owner serializes hardware and Rust access.
+        unsafe { &*self.apic_page.as_mut_ptr().cast::<LocalAPICRegs>() }
     }
 
     /// Virtual-APIC address (64 bits).

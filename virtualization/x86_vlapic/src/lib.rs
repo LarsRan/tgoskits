@@ -74,9 +74,18 @@ pub use self::{
 impl<H: host::X86VlapicHostOps> EmulatedLocalApic<H> {
     /// Create a new `EmulatedLocalApic`.
     pub fn new(runtime: H::Runtime, vm_id: X86VmId, vcpu_id: X86VcpuId) -> Self {
-        EmulatedLocalApic {
-            vlapic_regs: VirtualApicRegs::new(runtime, vm_id, vcpu_id),
-        }
+        Self::try_new(runtime, vm_id, vcpu_id).expect("allocate virtual APIC")
+    }
+
+    /// Creates a local APIC or reports failure to allocate its register page.
+    pub fn try_new(
+        runtime: H::Runtime,
+        vm_id: X86VmId,
+        vcpu_id: X86VcpuId,
+    ) -> X86VlapicResult<Self> {
+        Ok(Self {
+            vlapic_regs: VirtualApicRegs::try_new(runtime, vm_id, vcpu_id)?,
+        })
     }
 }
 

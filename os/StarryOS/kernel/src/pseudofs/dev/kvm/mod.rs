@@ -1,6 +1,9 @@
-//! The experimental, single-page Intel KVM userspace path.
+//! The experimental Intel KVM userspace path for bounded guest programs.
 
+mod cpuid;
 mod irqchip;
+mod lapic;
+mod msr;
 mod pit;
 mod vmx;
 
@@ -9,6 +12,7 @@ use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
     vec,
+    vec::Vec,
 };
 use core::sync::atomic::{AtomicU8, Ordering};
 
@@ -22,12 +26,14 @@ use axpoll::{IoEvents, Pollable};
 use bytemuck::{Pod, Zeroable};
 use linux_raw_sys::general::O_RDWR;
 
-use self::{irqchip::IrqChip, pit::Pit};
+use self::{cpuid::Cpuid, irqchip::IrqChip, lapic::Lapic, msr::Msrs, pit::Pit};
 use crate::{
     Errno, StarryResult,
     device::{DeviceDriver, DeviceOpenAction},
     file::{FileLike, add_file_like},
-    mm::{AddressSpaceId, SharedMapping, VmMutPtr, VmPtr, vm_load, vm_write_slice},
+    mm::{
+        AddressSpaceId, SharedMapping, VmMutPtr, VmPtr, prepare_user_write, vm_load, vm_write_slice,
+    },
     sync::Mutex,
     task::{ProcessData, UserTaskRef},
 };
@@ -37,21 +43,31 @@ const GET_API_VERSION: u32 = 0xae00;
 const CREATE_VM: u32 = 0xae01;
 const CHECK_EXTENSION: u32 = 0xae03;
 const GET_VCPU_MMAP_SIZE: u32 = 0xae04;
+const GET_SUPPORTED_CPUID: u32 = 0xc008_ae05;
 const CREATE_VCPU: u32 = 0xae41;
 const SET_USER_MEMORY_REGION: u32 = 0x4020_ae46;
 const SET_TSS_ADDR: u32 = 0xae47;
 const CREATE_IRQCHIP: u32 = 0xae60;
 const IRQ_LINE: u32 = 0x4008_ae61;
+const SET_GSI_ROUTING: u32 = 0x4008_ae6a;
 const CREATE_PIT2: u32 = 0x4040_ae77;
 const RUN: u32 = 0xae80;
 const GET_REGS: u32 = 0x8090_ae81;
 const SET_REGS: u32 = 0x4090_ae82;
 const GET_SREGS: u32 = 0x8138_ae83;
 const SET_SREGS: u32 = 0x4138_ae84;
+const GET_MSRS: u32 = 0xc008_ae88;
+const SET_MSRS: u32 = 0x4008_ae89;
+const GET_FPU: u32 = 0x81a0_ae8c;
+const SET_FPU: u32 = 0x41a0_ae8d;
+const GET_LAPIC: u32 = 0x8400_ae8e;
+const SET_LAPIC: u32 = 0x4400_ae8f;
+const SET_CPUID2: u32 = 0x4008_ae90;
 const RUN_DATA: usize = 256;
 const MAX_RAM_BYTES: usize = 512 * 1024 * 1024;
 const CAP_HLT: usize = 1;
 const CAP_SET_TSS_ADDR: usize = 4;
+const CAP_EXT_CPUID: usize = 7;
 const TSS_REGION_SIZE: usize = 3 * PAGE_SIZE_4K;
 const TSS_ADDRESS_LIMIT: usize = (1 << 32) - TSS_REGION_SIZE;
 
@@ -80,7 +96,32 @@ struct Registers {
     rflags: u64,
 }
 
-fn sregs(reset: bool) -> [u64; 39] {
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+struct FpuState {
+    fpr: [[u8; 16]; 8],
+    fcw: u16,
+    fsw: u16,
+    ftwx: u8,
+    pad1: u8,
+    last_opcode: u16,
+    last_ip: u64,
+    last_dp: u64,
+    xmm: [[u8; 16]; 16],
+    mxcsr: u32,
+    pad2: u32,
+}
+
+impl FpuState {
+    fn reset() -> Self {
+        Self {
+            fcw: 0x37f,
+            ..Self::zeroed()
+        }
+    }
+}
+
+fn sregs(selectors: Option<[u16; 6]>) -> [u64; 39] {
     let mut regs = [0; 39];
     // Segment base, limit+selector+type+present, then remaining flags.
     for i in 0..8 {
@@ -95,7 +136,12 @@ fn sregs(reset: bool) -> [u64; 39] {
             regs[i * 3 + 2] = 1 << 16; // S bit in kvm_segment.
         }
     }
-    if reset {
+    if let Some(selectors) = selectors {
+        for (index, selector) in selectors.into_iter().enumerate() {
+            regs[index * 3] = u64::from(selector) << 4;
+            regs[index * 3 + 1] |= u64::from(selector) << 32;
+        }
+    } else {
         regs[0] = 0xffff_0000;
         regs[1] |= 0xf000 << 32;
     }
@@ -127,7 +173,11 @@ struct VmState {
 
 struct CpuState {
     regs: Registers,
-    flat_cs: bool,
+    pending_io_read: bool,
+    selectors: Option<[u16; 6]>,
+    lapic: Option<Lapic>,
+    cpuid: Cpuid,
+    msrs: Msrs,
 }
 
 struct Cpu {
@@ -200,6 +250,22 @@ impl Vm {
         }
         let irqchip = self.state.lock().irqchip.clone().ok_or(Errno::ENXIO)?;
         irqchip.set_line(line.gsi as usize, line.level == 1)?;
+        Ok(0)
+    }
+
+    fn set_gsi_routing(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
+        let [count, flags] = (arg as *const [u32; 2]).vm_read(current)?;
+        if flags != 0 || count as usize > irqchip::MAX_ROUTES {
+            return Err(Errno::EINVAL.into());
+        }
+        let irqchip = self.state.lock().irqchip.clone().ok_or(Errno::ENXIO)?;
+        let entries_addr = arg.checked_add(8).ok_or(Errno::EFAULT)?;
+        let entries = if count == 0 {
+            Vec::new()
+        } else {
+            vm_load(current, entries_addr as *const irqchip::RouteEntry, count as usize)?
+        };
+        irqchip.set_routes(&entries)?;
         Ok(0)
     }
 
@@ -297,7 +363,11 @@ impl Vm {
                         rip: 0xfff0,
                         rflags: 2,
                     },
-                    flat_cs: false,
+                    pending_io_read: false,
+                    selectors: None,
+                    cpuid: Cpuid::new(),
+                    msrs: Msrs::new(),
+                    lapic: state.irqchip.as_ref().map(Lapic::new).transpose()?,
                 }),
                 run_page: Arc::new(GlobalPage::alloc_zero()?),
             }))),
@@ -311,6 +381,20 @@ impl Vm {
 impl Cpu {
     fn run(&self, current: &UserTaskRef) -> StarryResult<usize> {
         let mut state = self.state.lock();
+        let run = self.run_page.as_ptr();
+        let read = |offset: usize| {
+            // SAFETY: the offsets used here refer to initialized bytes in
+            // the shared kvm_run page. Userspace can write them concurrently.
+            unsafe { AtomicU8::from_ptr(run.add(offset).cast_mut()).load(Ordering::Relaxed) }
+        };
+        // Linux completes pending I/O on reentry, even when immediate_exit
+        // prevents execution of the following guest instruction.
+        if core::mem::take(&mut state.pending_io_read) {
+            state.regs.general[0] = (state.regs.general[0] & !0xff) | u64::from(read(RUN_DATA));
+        }
+        if read(1) != 0 {
+            return Err(Errno::EINTR.into());
+        }
         let (ram, irqchip, pit) = {
             let vm = self.vm.state.lock();
             (
@@ -319,8 +403,10 @@ impl Cpu {
                 vm.pit.clone(),
             )
         };
-        let rip = state.regs.rip as usize;
-        if !state.flat_cs || rip > u16::MAX as usize || rip >= ram.size {
+        let selectors = state.selectors.ok_or(Errno::EOPNOTSUPP)?;
+        let rip = usize::from(u16::try_from(state.regs.rip).map_err(|_| Errno::EOPNOTSUPP)?);
+        let instruction = (usize::from(selectors[0]) << 4) + rip;
+        if instruction >= ram.size {
             return Err(Errno::EOPNOTSUPP.into());
         }
         let pin = current
@@ -333,7 +419,7 @@ impl Cpu {
         }
         // lkvm registers RAM before it fills it. Copy and validate the code
         // page on RUN, then use only the immutable kernel copy for VMX entry.
-        let gpa = rip & !(PAGE_SIZE_4K - 1);
+        let gpa = instruction & !(PAGE_SIZE_4K - 1);
         let bytes = vm_load(
             current,
             (ram.userspace_addr + gpa) as *const u8,
@@ -341,47 +427,62 @@ impl Cpu {
         )?;
         let mut page = GlobalPage::alloc()?;
         page.as_slice_mut().copy_from_slice(&bytes);
-        if !valid_smoke_program(&bytes[rip - gpa..], irqchip.is_some(), pit.is_some()) {
-            return Err(Errno::EOPNOTSUPP.into());
-        }
-        let run = self.run_page.as_ptr();
-        // SAFETY: this initialized byte occupies the UAPI immediate_exit
-        // offset. The mapping can be written by userspace, so load atomically.
-        if unsafe { AtomicU8::from_ptr(run.wrapping_add(1).cast_mut()).load(Ordering::Relaxed) }
-            != 0
-        {
-            return Err(Errno::EINTR.into());
-        }
+        let start = instruction - gpa;
+        let end = (start + (usize::from(u16::MAX) + 1 - rip)).min(PAGE_SIZE_4K);
+        let data_gpa = smoke_data_page(&bytes[start..end], usize::from(selectors[1]) << 4)?;
+        let data = if let Some(data_gpa) = data_gpa {
+            if data_gpa == gpa || data_gpa >= ram.size {
+                return Err(Errno::EOPNOTSUPP.into());
+            }
+            let address = ram.userspace_addr + data_gpa;
+            prepare_user_write(current, address, PAGE_SIZE_4K)?;
+            Some(vmx::RamPage {
+                mm: &pin,
+                address: VirtAddr::from(address),
+                gpa: data_gpa,
+            })
+        } else {
+            None
+        };
         let exit = loop {
-            let exit = vmx::run(&page, gpa, &state.regs)?;
+            let exit = vmx::run(&page, gpa, &state.regs, selectors, data.as_ref())?;
             state.regs.rip = exit.rip as u64;
-            state.regs.general[0] = exit.rax;
-            let Some((port, input)) = exit.port else {
-                break exit;
+            state.regs.general[..4].copy_from_slice(&exit.general);
+            let (port, input) = match exit.kind {
+                vmx::ExitKind::Io { port, input } => (port, input),
+                vmx::ExitKind::Cpuid => {
+                    let result = state.cpuid.result(exit.general[0] as u32);
+                    state.regs.general[..4].copy_from_slice(&result);
+                    continue;
+                }
+                vmx::ExitKind::ReadMsr => {
+                    let value = state.msrs.read(exit.general[2] as u32).ok_or(Errno::EOPNOTSUPP)?;
+                    state.regs.general[0] = value & u64::from(u32::MAX);
+                    state.regs.general[3] = value >> 32;
+                    continue;
+                }
+                vmx::ExitKind::Halt => break exit,
             };
             let read = if let Some(chip) = irqchip.as_ref().filter(|_| IrqChip::contains_port(port))
             {
                 if input {
                     Some(chip.read_port(port)?)
                 } else {
-                    chip.write_port(port, exit.rax as u8)?;
+                    chip.write_port(port, exit.general[0] as u8)?;
                     None
                 }
             } else if let Some(pit) = pit.as_ref().filter(|_| Pit::contains_port(port)) {
                 if input {
                     Some(pit.read_port(port)?)
                 } else {
-                    pit.write_port(port, exit.rax as u8)?;
+                    pit.write_port(port, exit.general[0] as u8)?;
                     None
                 }
             } else {
-                if input {
-                    return Err(Errno::EIO.into());
-                }
                 break exit;
             };
             if let Some(data) = read {
-                state.regs.general[0] = (exit.rax & !0xff) | u64::from(data);
+                state.regs.general[0] = (exit.general[0] & !0xff) | u64::from(data);
             }
         };
         // Only this vCPU's lock permits kernel writes. The page is initialized
@@ -396,12 +497,13 @@ impl Cpu {
                 }
             }
         };
-        let reason = if let Some((port, _)) = exit.port {
-            write(32, &[1, 1]);
+        let reason = if let vmx::ExitKind::Io { port, input } = exit.kind {
+            state.pending_io_read = input;
+            write(32, &[u8::from(!input), 1]);
             write(34, &port.to_le_bytes());
             write(36, &1u32.to_le_bytes());
             write(40, &(RUN_DATA as u64).to_le_bytes());
-            write(RUN_DATA, &[exit.rax as u8]);
+            write(RUN_DATA, &[if input { 0 } else { exit.general[0] as u8 }]);
             2u32 // KVM_EXIT_IO
         } else {
             5u32 // KVM_EXIT_HLT
@@ -411,24 +513,37 @@ impl Cpu {
     }
 }
 
-// Validate the entire remaining straight-line program before VMX entry.
-// With no branches or guest memory writes, the interrupt-masked run can
-// execute at most this many bounded instructions before HLT.
-fn valid_smoke_program(mut code: &[u8], irqchip: bool, pit: bool) -> bool {
+// Validate the bounded instruction stream. The code page stays immutable and
+// only one separate data page can be exposed to guest writes.
+fn smoke_data_page(mut code: &[u8], ds_base: usize) -> StarryResult<Option<usize>> {
+    let mut data_page = None;
     for _ in 0..16 {
         code = match code {
-            [0xf4, ..] => return true,
+            [0xf4, ..] => return Ok(data_page),
+            // CPUID and RDMSR exit. FNSTSW AX only reads the reset x87 state.
+            [0x0f, 0xa2 | 0x32, rest @ ..] | [0xdf, 0xe0, rest @ ..] => rest,
             [0xb0 | 0xe6, _, rest @ ..] => rest,
-            [0xe4, port, rest @ ..]
-                if (irqchip && IrqChip::contains_port(u16::from(*port)))
-                    || (pit && Pit::contains_port(u16::from(*port))) =>
-            {
+            // MOV DX, imm16 and OUT DX, AL can address a userspace serial port.
+            [0xba, _, _, rest @ ..] | [0xee, rest @ ..] => rest,
+            [0xc6, 0x06, low, high, _, rest @ ..] => {
+                let address = ds_base + usize::from(u16::from_le_bytes([*low, *high]));
+                let page = address & !(PAGE_SIZE_4K - 1);
+                if data_page.is_some_and(|previous| previous != page) {
+                    return Err(Errno::EOPNOTSUPP.into());
+                }
+                data_page = Some(page);
                 rest
             }
-            _ => return false,
-        };
+            [0xe4, _, rest @ ..] | [0xec, rest @ ..] => rest,
+            // A positive short jump remains acyclic and inside the verified
+            // portion of the current CS and instruction page.
+            [0xeb, displacement @ 0..=127, rest @ ..] => {
+                rest.get(usize::from(*displacement)..).ok_or(Errno::EOPNOTSUPP)?
+            }
+            _ => break,
+        }
     }
-    false
+    Err(Errno::EOPNOTSUPP.into())
 }
 
 impl Pollable for Endpoint {
@@ -478,7 +593,11 @@ impl FileLike for Endpoint {
             Self::System => match cmd {
                 GET_API_VERSION => Ok(12),
                 GET_VCPU_MMAP_SIZE => Ok(PAGE_SIZE_4K),
-                CHECK_EXTENSION => Ok(usize::from(matches!(arg, CAP_HLT | CAP_SET_TSS_ADDR))),
+                CHECK_EXTENSION => Ok(usize::from(matches!(
+                    arg,
+                    CAP_HLT | CAP_SET_TSS_ADDR | CAP_EXT_CPUID
+                ))),
+                GET_SUPPORTED_CPUID => Cpuid::get_supported(current, arg),
                 CREATE_VM if arg == 0 => Ok(add_file_like(
                     Arc::new(Self::Vm(Arc::new(Vm {
                         owner: Arc::downgrade(&current.as_thread().proc_data),
@@ -500,6 +619,7 @@ impl FileLike for Endpoint {
                 match cmd {
                     CREATE_IRQCHIP => vm.create_irqchip(),
                     IRQ_LINE => vm.set_irq_line(current, arg),
+                    SET_GSI_ROUTING => vm.set_gsi_routing(current, arg),
                     CREATE_PIT2 => vm.create_pit(current, arg),
                     SET_TSS_ADDR => vm.set_tss_address(arg),
                     SET_USER_MEMORY_REGION => vm.memory_region(current, arg),
@@ -517,23 +637,79 @@ impl FileLike for Endpoint {
                     }
                     SET_REGS => {
                         let regs = (arg as *const Registers).vm_read(current)?;
-                        if regs.rflags != 2 || regs.general[1..].iter().any(|&value| value != 0) {
+                        if regs.rflags != 2 || regs.general[8..].iter().any(|&value| value != 0) {
                             return Err(Errno::EOPNOTSUPP.into());
                         }
                         cpu.state.lock().regs = regs;
                         Ok(0)
                     }
                     GET_SREGS => {
-                        let reset = !cpu.state.lock().flat_cs;
-                        vm_write_slice(current, arg as *mut u64, &sregs(reset))?;
+                        let selectors = cpu.state.lock().selectors;
+                        vm_write_slice(current, arg as *mut u64, &sregs(selectors))?;
                         Ok(0)
                     }
                     SET_SREGS => {
                         let regs = vm_load(current, arg as *const u64, 39)?;
-                        if regs != sregs(false) {
+                        let selectors = core::array::from_fn(|index| {
+                            (regs[index * 3 + 1] >> 32) as u16
+                        });
+                        if regs != sregs(Some(selectors)) {
                             return Err(Errno::EOPNOTSUPP.into());
                         }
-                        cpu.state.lock().flat_cs = true;
+                        cpu.state.lock().selectors = Some(selectors);
+                        Ok(0)
+                    }
+                    GET_MSRS => {
+                        let mut entries = msr::load_entries(current, arg)?;
+                        let count = cpu.state.lock().msrs.get(&mut entries);
+                        msr::store_entries(current, arg, &entries[..count])?;
+                        Ok(count)
+                    }
+                    SET_MSRS => {
+                        let entries = msr::load_entries(current, arg)?;
+                        Ok(cpu.state.lock().msrs.set(&entries))
+                    }
+                    GET_FPU => {
+                        (arg as *mut FpuState).vm_write(current, FpuState::reset())?;
+                        Ok(0)
+                    }
+                    SET_FPU => {
+                        let mut state = (arg as *const FpuState).vm_read(current)?;
+                        state.pad1 = 0;
+                        state.pad2 = 0;
+                        // Linux's legacy KVM_FPU ABI leaves MXCSR to KVM_XSAVE.
+                        state.mxcsr = 0;
+                        // GuestXstate initializes this image on every entry.
+                        // The bounded instruction set cannot modify it.
+                        if state != FpuState::reset() {
+                            return Err(Errno::EOPNOTSUPP.into());
+                        }
+                        Ok(0)
+                    }
+                    GET_LAPIC => {
+                        let snapshot = cpu
+                            .state
+                            .lock()
+                            .lapic
+                            .as_ref()
+                            .ok_or(Errno::ENXIO)?
+                            .snapshot();
+                        vm_write_slice(current, arg as *mut u8, &snapshot)?;
+                        Ok(0)
+                    }
+                    SET_LAPIC => {
+                        let state = vm_load(current, arg as *const u8, lapic::STATE_BYTES)?;
+                        let mut cpu_state = cpu.state.lock();
+                        cpu_state
+                            .lapic
+                            .as_mut()
+                            .ok_or(Errno::ENXIO)?
+                            .set_lint_state(&state)?;
+                        Ok(0)
+                    }
+                    SET_CPUID2 => {
+                        let cpuid = Cpuid::from_user(current, arg)?;
+                        cpu.state.lock().cpuid = cpuid;
                         Ok(0)
                     }
                     RUN => cpu.run(current),

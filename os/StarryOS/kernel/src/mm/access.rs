@@ -965,6 +965,12 @@ pub(crate) fn prepare_user_read(task: &UserTaskRef, start: usize, len: usize) ->
     UserAccess::<Faultable>::new(start, len, UserAccessIntent::Read)?.prepare(task, "read")
 }
 
+/// Faults in a user range for a device that revalidates and retains its mapping.
+#[cfg(all(feature = "kvm-smoke", target_arch = "x86_64", target_os = "none"))]
+pub(crate) fn prepare_user_write(task: &UserTaskRef, start: usize, len: usize) -> VmResult {
+    UserAccess::<Faultable>::new(start, len, UserAccessIntent::ReadWrite)?.prepare(task, "write")
+}
+
 /// User-memory capability bound to one live Starry task generation.
 pub(crate) struct UserMemoryProvider<'task> {
     task: &'task UserTaskRef,

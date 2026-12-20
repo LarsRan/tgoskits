@@ -32,7 +32,7 @@ pub(super) struct Pit(Option<EmulatedPit<Host>>);
 impl Pit {
     pub(super) fn new(irqchip: &Arc<IrqChip>) -> Self {
         Self(Some(EmulatedPit::new_for_vcpu_with_runtime(
-            TimerPort(Arc::downgrade(irqchip)),
+            TimerPort::new(irqchip),
             0,
             0,
         )))
@@ -72,7 +72,7 @@ impl Drop for Pit {
     }
 }
 
-struct Host;
+pub(super) struct Host;
 
 impl X86VlapicHostOps for Host {
     type TimerHandle = KernelTimerHandle;
@@ -110,7 +110,13 @@ impl X86VlapicHostOps for Host {
 }
 
 #[derive(Clone)]
-struct TimerPort(Weak<IrqChip>);
+pub(super) struct TimerPort(Weak<IrqChip>);
+
+impl TimerPort {
+    pub(super) fn new(irqchip: &Arc<IrqChip>) -> Self {
+        Self(Arc::downgrade(irqchip))
+    }
+}
 
 impl X86VlapicRuntimeOps for TimerPort {
     type TimerHandle = KernelTimerHandle;
