@@ -32,7 +32,7 @@ use crate::{
     device::{DeviceDriver, DeviceOpenAction},
     file::{FileLike, add_file_like},
     mm::{
-        AddressSpaceId, SharedMapping, VmMutPtr, VmPtr, prepare_user_write, vm_load, vm_write_slice,
+        AddressSpaceId, SharedMapping, VmMutPtr, VmPtr, prepare_user_read, prepare_user_write, vm_load, vm_write_slice,
     },
     sync::Mutex,
     task::{ProcessData, UserTaskRef},
@@ -429,17 +429,26 @@ impl Cpu {
         page.as_slice_mut().copy_from_slice(&bytes);
         let start = instruction - gpa;
         let end = (start + (usize::from(u16::MAX) + 1 - rip)).min(PAGE_SIZE_4K);
-        let data_gpas = smoke_data_pages(&bytes[start..end], selectors, state.regs.general[6])?;
-        let mut data = Vec::with_capacity(data_gpas.len());
-        for data_gpa in data_gpas {
-            if data_gpa == gpa || data_gpa >= ram.size {
+        let pages = smoke_data_pages(&bytes[start..end], selectors, state.regs.general[6])?;
+        let mut data = Vec::with_capacity(pages.len());
+        for access in pages {
+            if access.gpa == gpa && !access.writable {
+                // The validated code snapshot is already readable.
+                continue;
+            }
+            if access.gpa == gpa || access.gpa >= ram.size {
                 return Err(Errno::EOPNOTSUPP.into());
             }
-            let address = ram.userspace_addr + data_gpa;
-            prepare_user_write(current, address, PAGE_SIZE_4K)?;
+            let address = ram.userspace_addr + access.gpa;
+            if access.writable {
+                prepare_user_write(current, address, PAGE_SIZE_4K)?;
+            } else {
+                prepare_user_read(current, address, PAGE_SIZE_4K)?;
+            }
             data.push(vmx::RamPage {
                 address: VirtAddr::from(address),
-                gpa: data_gpa,
+                gpa: access.gpa,
+                writable: access.writable,
             });
         }
         let exit = loop {
@@ -518,27 +527,43 @@ impl Cpu {
     }
 }
 
-// Validate the bounded program and collect the writable pages it can address.
+struct DataPage {
+    gpa: usize,
+    writable: bool,
+}
+
+// Validate the bounded program and collect the pages it can address.
 // DS/SS are kept fixed here and only instructions with statically known stack
 // effects are allowed. The immutable code page is mapped separately.
 fn smoke_data_pages(
     mut code: &[u8],
     selectors: [u16; 6],
     rsp: u64,
-) -> StarryResult<Vec<usize>> {
+) -> StarryResult<Vec<DataPage>> {
     let ds = usize::from(selectors[1]) << 4;
     let ss = usize::from(selectors[5]) << 4;
     let mut sp = rsp as u16;
-    let mut pages = Vec::new();
-    let mut use_page = |address| {
-        let page = address & !(PAGE_SIZE_4K - 1);
-        if !pages.contains(&page) {
-            pages.push(page);
+    let mut pages: Vec<DataPage> = Vec::new();
+    let mut branch_targets = Vec::new();
+    let mut use_page = |address, writable| {
+        let gpa = address & !(PAGE_SIZE_4K - 1);
+        if let Some(page) = pages.iter_mut().find(|page| page.gpa == gpa) {
+            page.writable |= writable;
+        } else {
+            pages.push(DataPage { gpa, writable });
         }
     };
-    for _ in 0..16 {
+    // Count all visited instructions, including both outcomes of every
+    // conditional jump. Every accepted path must end in HLT.
+    for _ in 0..64 {
         code = match code {
-            [0xf4, ..] => return Ok(pages),
+            [0xf4, ..] => {
+                let Some((target, target_sp)) = branch_targets.pop() else {
+                    return Ok(pages);
+                };
+                sp = target_sp;
+                target
+            }
             // CPUID and RDMSR exit. FNSTSW AX only reads the reset x87 state.
             [0x0f, 0xa2 | 0x32, rest @ ..] | [0xdf, 0xe0, rest @ ..] => rest,
             // Byte PIO and flag updates that cannot enable interrupts.
@@ -549,11 +574,29 @@ fn smoke_data_pages(
                 rest
             }
             [0xb8..=0xbf, _, _, rest @ ..] => rest,
+            // Compare two registers or move into a register other than SP.
+            [0x39 | 0x3b, 0xc0..=0xff, rest @ ..] => rest,
+            [0x89, mod_rm @ 0xc0..=0xff, rest @ ..] if mod_rm & 7 != 4 => rest,
             // MOV from DS/SS into a GPR other than SP, or MOV a GPR into ES.
             [0x8c, 0xd0..=0xd3 | 0xd5..=0xd7 | 0xd8..=0xdb | 0xdd..=0xdf, rest @ ..]
             | [0x8e, 0xc0..=0xc7, rest @ ..] => rest,
+            [0xf6, 0x06, low, high, _, rest @ ..] => {
+                use_page(ds + usize::from(u16::from_le_bytes([*low, *high])), false);
+                rest
+            }
+            [0x8b, mod_rm, low, high, rest @ ..]
+                if mod_rm & 0xc7 == 0x06 && mod_rm & 0x38 != 0x20 =>
+            {
+                let offset = u16::from_le_bytes([*low, *high]);
+                if offset == u16::MAX {
+                    return Err(Errno::EOPNOTSUPP.into());
+                }
+                use_page(ds + usize::from(offset), false);
+                use_page(ds + usize::from(offset) + 1, false);
+                rest
+            }
             [0xc6, 0x06, low, high, _, rest @ ..] => {
-                use_page(ds + usize::from(u16::from_le_bytes([*low, *high])));
+                use_page(ds + usize::from(u16::from_le_bytes([*low, *high])), true);
                 rest
             }
             [0x1e | 0x50..=0x57, rest @ ..] | [0x68, _, _, rest @ ..] => {
@@ -561,20 +604,25 @@ fn smoke_data_pages(
                 if sp == u16::MAX {
                     return Err(Errno::EOPNOTSUPP.into());
                 }
-                use_page(ss + usize::from(sp));
-                use_page(ss + usize::from(sp) + 1);
+                use_page(ss + usize::from(sp), true);
+                use_page(ss + usize::from(sp) + 1, true);
                 rest
             }
             [0x58..=0x5b | 0x5d..=0x5f, rest @ ..] => {
                 if sp == u16::MAX {
                     return Err(Errno::EOPNOTSUPP.into());
                 }
-                use_page(ss + usize::from(sp));
-                use_page(ss + usize::from(sp) + 1);
+                use_page(ss + usize::from(sp), false);
+                use_page(ss + usize::from(sp) + 1, false);
                 sp = sp.wrapping_add(2);
                 rest
             }
             // A positive short jump remains inside the verified CS range.
+            [0x70..=0x7f, displacement @ 0..=127, rest @ ..] => {
+                let target = rest.get(usize::from(*displacement)..).ok_or(Errno::EOPNOTSUPP)?;
+                branch_targets.push((target, sp));
+                rest
+            }
             [0xeb, displacement @ 0..=127, rest @ ..] => {
                 rest.get(usize::from(*displacement)..).ok_or(Errno::EOPNOTSUPP)?
             }
@@ -675,7 +723,9 @@ impl FileLike for Endpoint {
                     }
                     SET_REGS => {
                         let regs = (arg as *const Registers).vm_read(current)?;
-                        if regs.rflags & !0x403 != 0 || regs.rflags & 2 == 0 {
+                        // Arithmetic flags, direction flag and the fixed bit 1.
+                        const REAL_MODE_FLAGS: u64 = 0xcd7;
+                        if regs.rflags & !REAL_MODE_FLAGS != 0 || regs.rflags & 2 == 0 {
                             return Err(Errno::EOPNOTSUPP.into());
                         }
                         cpu.state.lock().regs = regs;

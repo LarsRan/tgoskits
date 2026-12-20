@@ -72,6 +72,7 @@ pub(super) struct GuestExit {
 pub(super) struct RamPage {
     pub(super) address: VirtAddr,
     pub(super) gpa: usize,
+    pub(super) writable: bool,
 }
 
 pub(super) fn run(
@@ -133,9 +134,15 @@ pub(super) fn run(
         for data in data {
             let vma = mm.find_area_snapshot(data.address).ok_or(Errno::EFAULT)?;
             let (physical, flags) = mm.query_mapping(data.address).ok_or(Errno::EFAULT)?;
+            let mut required = MappingFlags::USER | MappingFlags::READ;
+            let mut permissions = EptFlags::READ;
+            if data.writable {
+                required |= MappingFlags::WRITE;
+                permissions |= EptFlags::WRITE;
+            }
             if !matches!(*vma.group.source, MappingSource::Anonymous(_))
-                || !vma.rights.contains(MappingFlags::USER | MappingFlags::WRITE)
-                || !flags.contains(MappingFlags::USER | MappingFlags::WRITE)
+                || !vma.rights.contains(required)
+                || !flags.contains(required)
             {
                 return Err(Errno::EFAULT.into());
             }
@@ -144,7 +151,7 @@ pub(super) fn run(
                 data.gpa / PAGE_SIZE_4K,
                 EptEntry::new_page(
                     physical.into(),
-                    (EptFlags::READ | EptFlags::WRITE).with_memory_type(EptMemoryType::WriteBack),
+                    permissions.with_memory_type(EptMemoryType::WriteBack),
                     false,
                 ),
             );
