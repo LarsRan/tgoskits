@@ -33,12 +33,17 @@ const CHECK_EXTENSION: u32 = 0xae03;
 const GET_VCPU_MMAP_SIZE: u32 = 0xae04;
 const CREATE_VCPU: u32 = 0xae41;
 const SET_USER_MEMORY_REGION: u32 = 0x4020_ae46;
+const SET_TSS_ADDR: u32 = 0xae47;
 const RUN: u32 = 0xae80;
 const GET_REGS: u32 = 0x8090_ae81;
 const SET_REGS: u32 = 0x4090_ae82;
 const GET_SREGS: u32 = 0x8138_ae83;
 const SET_SREGS: u32 = 0x4138_ae84;
 const RUN_DATA: usize = 256;
+const CAP_HLT: usize = 1;
+const CAP_SET_TSS_ADDR: usize = 4;
+const TSS_REGION_SIZE: usize = 3 * PAGE_SIZE_4K;
+const TSS_ADDRESS_LIMIT: usize = (1 << 32) - TSS_REGION_SIZE;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -91,6 +96,7 @@ struct Vm {
 struct VmState {
     page: Option<Arc<GlobalPage>>,
     has_vcpu: bool,
+    tss_address: Option<usize>,
 }
 
 struct CpuState {
@@ -152,6 +158,21 @@ impl Vm {
         }
     }
 
+    fn set_tss_address(&self, address: usize) -> StarryResult<usize> {
+        if !address.is_multiple_of(PAGE_SIZE_4K) || address > TSS_ADDRESS_LIMIT {
+            return Err(Errno::EINVAL.into());
+        }
+        let mut state = self.state.lock();
+        // Slot zero starts at GPA zero and currently occupies one page.
+        if address < PAGE_SIZE_4K && state.page.is_some() {
+            return Err(Errno::EINVAL.into());
+        }
+        // With unrestricted guest mode the processor retains the guest TR in
+        // VMCS. Keep the three-page ABI reservation out of guest RAM.
+        state.tss_address = Some(address);
+        Ok(0)
+    }
+
     fn memory_region(&self, current: &UserTaskRef, arg: usize) -> StarryResult<usize> {
         let region = (arg as *const MemoryRegion).vm_read(current)?;
         if region.slot != 0
@@ -167,7 +188,14 @@ impl Vm {
         let bytes = vm_load(current, region.userspace_addr as *const u8, PAGE_SIZE_4K)?;
         let mut page = GlobalPage::alloc()?;
         page.as_slice_mut().copy_from_slice(&bytes);
-        self.state.lock().page = Some(Arc::new(page));
+        let mut state = self.state.lock();
+        if state
+            .tss_address
+            .is_some_and(|address| address < PAGE_SIZE_4K)
+        {
+            return Err(Errno::EINVAL.into());
+        }
+        state.page = Some(Arc::new(page));
         Ok(0)
     }
 
@@ -297,13 +325,14 @@ impl FileLike for Endpoint {
             Self::System => match cmd {
                 GET_API_VERSION => Ok(12),
                 GET_VCPU_MMAP_SIZE => Ok(PAGE_SIZE_4K),
-                CHECK_EXTENSION => Ok(0),
+                CHECK_EXTENSION => Ok(usize::from(matches!(arg, CAP_HLT | CAP_SET_TSS_ADDR))),
                 CREATE_VM if arg == 0 => Ok(add_file_like(
                     Arc::new(Self::Vm(Arc::new(Vm {
                         owner: Arc::downgrade(&current.as_thread().proc_data),
                         state: Mutex::new(VmState {
                             page: None,
                             has_vcpu: false,
+                            tss_address: None,
                         }),
                     }))),
                     true,
@@ -314,6 +343,7 @@ impl FileLike for Endpoint {
             Self::Vm(vm) => {
                 vm.check_owner(current)?;
                 match cmd {
+                    SET_TSS_ADDR => vm.set_tss_address(arg),
                     SET_USER_MEMORY_REGION => vm.memory_region(current, arg),
                     CREATE_VCPU => Vm::create_cpu(vm, arg),
                     _ => Err(Errno::ENOTTY.into()),
