@@ -63,6 +63,8 @@ const SET_FPU: u32 = 0x41a0_ae8d;
 const GET_LAPIC: u32 = 0x8400_ae8e;
 const SET_LAPIC: u32 = 0x4400_ae8f;
 const SET_CPUID2: u32 = 0x4008_ae90;
+const FLAG_IF: u64 = 1 << 9;
+const BOUNDED_GUEST_FLAGS: u64 = 0xed7;
 const RUN_DATA: usize = 256;
 const MAX_RAM_BYTES: usize = 512 * 1024 * 1024;
 const CAP_HLT: usize = 1;
@@ -388,22 +390,36 @@ impl Vm {
 }
 
 impl Cpu {
+    fn read_run_byte(&self, offset: usize) -> u8 {
+        // SAFETY: callers use initialized offsets within kvm_run, which may
+        // also be written by userspace.
+        unsafe {
+            AtomicU8::from_ptr(self.run_page.as_ptr().add(offset).cast_mut())
+                .load(Ordering::Relaxed)
+        }
+    }
+
     fn run(&self, current: &UserTaskRef) -> StarryResult<usize> {
         let mut state = self.state.lock();
-        let run = self.run_page.as_ptr();
-        let read = |offset: usize| {
-            // SAFETY: the offsets used here refer to initialized bytes in
-            // the shared kvm_run page. Userspace can write them concurrently.
-            unsafe { AtomicU8::from_ptr(run.add(offset).cast_mut()).load(Ordering::Relaxed) }
-        };
-        // Linux completes pending I/O on reentry, even when immediate_exit
-        // prevents execution of the following guest instruction.
+        // Complete pending userspace I/O before processing immediate_exit.
         if core::mem::take(&mut state.pending_io_read) {
-            state.regs.general[0] = (state.regs.general[0] & !0xff) | u64::from(read(RUN_DATA));
+            state.regs.general[0] =
+                (state.regs.general[0] & !0xff) | u64::from(self.read_run_byte(RUN_DATA));
         }
-        if read(1) != 0 {
-            return Err(Errno::EINTR.into());
+        for _ in 0..16 {
+            if self.read_run_byte(1) != 0 {
+                return Err(Errno::EINTR.into());
+            }
+            if self.run_region(current, &mut state)? {
+                return Ok(0);
+            }
         }
+        warn!("KVM real-mode far transfer budget exhausted");
+        Err(Errno::EOPNOTSUPP.into())
+    }
+
+    // Returns true after publishing a userspace-visible KVM exit.
+    fn run_region(&self, current: &UserTaskRef, state: &mut CpuState) -> StarryResult<bool> {
         let (ram, irqchip, pit) = {
             let vm = self.vm.state.lock();
             (
@@ -432,6 +448,12 @@ impl Cpu {
         if pin.id() != ram.address_space {
             return Err(Errno::EIO.into());
         }
+        if !state.protected32 && state.regs.rflags & FLAG_IF != 0
+            && let Some(chip) = &irqchip
+            && chip.deliver_pic_interrupt(|vector| inject_real_mode_irq(current, state, ram, vector))?
+        {
+            return Ok(false);
+        }
         // lkvm registers RAM before it fills it. Copy and validate the code
         // page on RUN, then use only the immutable kernel copy for VMX entry.
         let gpa = instruction & !(PAGE_SIZE_4K - 1);
@@ -445,19 +467,27 @@ impl Cpu {
         let start = instruction - gpa;
         let end = (cs_limit + 1 - gpa).min(PAGE_SIZE_4K);
         let code = &bytes[start..end];
-        let pages = if state.protected32 {
+        let plan = if state.protected32 {
             validate_protected32_code(code)?;
-            Vec::new()
+            RealModePlan::default()
         } else if code.starts_with(&[0x0f, 0x01, 0x16]) {
             validate_protected32_transition(&bytes, start, end, gpa, selectors[1])?;
-            Vec::new()
+            RealModePlan::default()
         } else {
-            smoke_data_pages(code, selectors, &state.regs)?
+            validate_real_mode_code(code, instruction, selectors, &state.regs)?
         };
-        let mut data = Vec::with_capacity(pages.len());
-        for access in pages {
-            if access.gpa == gpa && !access.writable {
-                // The validated code snapshot is already readable.
+        // RETF reads its target from mutable VMM RAM. Trap at that instruction
+        // instead of executing an arbitrary target under the current EPT.
+        for &(offset, _) in &plan.far_returns {
+            page.as_slice_mut()[start + offset] = 0xf4;
+        }
+        let mut data = Vec::with_capacity(plan.pages.len());
+        for access in plan.pages {
+            if (access.gpa == gpa && !access.required_write)
+                || (access.gpa >= ram.size && !access.required)
+            {
+                // The code snapshot remains read-only even if its page falls
+                // inside a runtime stack window.
                 continue;
             }
             if access.gpa == gpa || access.gpa >= ram.size {
@@ -505,7 +535,23 @@ impl Cpu {
                     state.regs.general[3] = value >> 32;
                     continue;
                 }
-                vmx::ExitKind::Halt => break exit,
+                vmx::ExitKind::HostInterrupt => {
+                    if self.read_run_byte(1) != 0 {
+                        return Err(Errno::EINTR.into());
+                    }
+                    continue;
+                }
+                vmx::ExitKind::Halt => {
+                    let cs_base = usize::from(exit.segments.selectors[0]) << 4;
+                    let from = cs_base + exit.regs.rip as usize - 1;
+                    if let Some((_, restore_flags)) = plan.far_returns.iter().find(|(offset, _)| {
+                        from.checked_sub(instruction) == Some(*offset)
+                    }) {
+                        complete_far_return(current, state, ram, *restore_flags)?;
+                        return Ok(false);
+                    }
+                    break exit;
+                }
             };
             let read = if let Some(chip) = irqchip.as_ref().filter(|_| IrqChip::contains_port(port))
             {
@@ -532,6 +578,7 @@ impl Cpu {
         // Only this vCPU's lock permits kernel writes. The page is initialized
         // for its lifetime and may have userspace aliases, so access it through
         // atomic bytes, never a Rust mutable slice.
+        let run = self.run_page.as_ptr();
         let write = |offset: usize, bytes: &[u8]| {
             for (index, byte) in bytes.iter().enumerate() {
                 // SAFETY: all offsets are within the allocated kvm_run page.
@@ -553,8 +600,75 @@ impl Cpu {
             5u32 // KVM_EXIT_HLT
         };
         write(8, &reason.to_le_bytes());
-        Ok(0)
+        Ok(true)
     }
+}
+
+// Inject a maskable real-mode IRQ at a KVM_RUN boundary. The next region
+// still validates its instruction stream before entering the processor.
+fn inject_real_mode_irq(
+    current: &UserTaskRef,
+    state: &mut CpuState,
+    ram: RamSlot,
+    vector: u8,
+) -> StarryResult {
+    let selectors = state.selectors.as_mut().ok_or(Errno::EIO)?;
+    let [ip, cs] = ((ram.userspace_addr + usize::from(vector) * 4) as *const [u16; 2])
+        .vm_read(current)?;
+    let sp = state.regs.general[6] as u16;
+    let new_sp = sp.checked_sub(6).ok_or(Errno::EOPNOTSUPP)?;
+    let gpa = (usize::from(selectors[5]) << 4) + usize::from(new_sp);
+    if gpa + 6 > ram.size {
+        return Err(Errno::EFAULT.into());
+    }
+    let frame = [
+        state.regs.rip as u16,
+        selectors[0],
+        state.regs.rflags as u16,
+    ];
+    let address = ram.userspace_addr + gpa;
+    prepare_user_write(current, address, 6)?;
+    vm_write_slice(current, address as *mut u8, bytemuck::cast_slice(&frame))?;
+    state.regs.rip = u64::from(ip);
+    selectors[0] = cs;
+    state.regs.rflags &= !FLAG_IF;
+    state.regs.general[6] =
+        (state.regs.general[6] & !u64::from(u16::MAX)) | u64::from(new_sp);
+    Ok(())
+}
+
+fn complete_far_return(
+    current: &UserTaskRef,
+    state: &mut CpuState,
+    ram: RamSlot,
+    restore_flags: bool,
+) -> StarryResult {
+    let selectors = state.selectors.as_mut().ok_or(Errno::EIO)?;
+    let sp = state.regs.general[6] as u16;
+    let ss_base = usize::from(selectors[5]) << 4;
+    let read_word = |offset: u16| -> StarryResult<u16> {
+        let gpa = ss_base + usize::from(offset);
+        if offset == u16::MAX || gpa + 2 > ram.size {
+            return Err(Errno::EFAULT.into());
+        }
+        let bytes = ((ram.userspace_addr + gpa) as *const [u8; 2]).vm_read(current)?;
+        Ok(u16::from_le_bytes(bytes))
+    };
+    let ip = read_word(sp)?;
+    let cs = read_word(sp.wrapping_add(2))?;
+    if restore_flags {
+        let flags = u64::from(read_word(sp.wrapping_add(4))?);
+        if flags & !BOUNDED_GUEST_FLAGS != 0 || flags & 2 == 0 {
+            return Err(Errno::EOPNOTSUPP.into());
+        }
+        state.regs.rflags = flags;
+    }
+    let frame_size = if restore_flags { 6 } else { 4 };
+    state.regs.rip = u64::from(ip);
+    selectors[0] = cs;
+    state.regs.general[6] =
+        (state.regs.general[6] & !u64::from(u16::MAX)) | u64::from(sp.wrapping_add(frame_size));
+    Ok(())
 }
 
 // The transition runs in hardware on the immutable instruction page. Before
@@ -626,43 +740,92 @@ fn validate_protected32_code(mut code: &[u8]) -> StarryResult {
 struct DataPage {
     gpa: usize,
     writable: bool,
+    required: bool,
+    required_write: bool,
+}
+
+#[derive(Default)]
+struct RealModePlan {
+    pages: Vec<DataPage>,
+    far_returns: Vec<(usize, bool)>,
 }
 
 // Validate the bounded program and collect the pages it can address.
 // Track register values only where needed to calculate stack addresses.
 // Any instruction that makes such a value unknown must invalidate it.
-fn smoke_data_pages(
+fn validate_real_mode_code(
     mut code: &[u8],
+    first_gpa: usize,
     selectors: [u16; 6],
     regs: &Registers,
-) -> StarryResult<Vec<DataPage>> {
+) -> StarryResult<RealModePlan> {
+    let first_end = first_gpa + code.len();
+    let reject = |code: &[u8], reason| {
+        warn!(
+            "KVM real-mode validation rejected GPA {:#x} ({:02x?}): {reason}",
+            first_end - code.len(),
+            &code[..code.len().min(4)]
+        );
+        Errno::EOPNOTSUPP
+    };
     let ds = selectors[1];
     let mut ss = selectors[5];
-    let mut sp = regs.general[6] as u16;
+    let mut sp = Some(regs.general[6] as u16);
     // KVM's register order differs from x86 ModR/M encoding.
     let mut known = [0, 2, 3, 1, 6, 7, 4, 5].map(|index| Some(regs.general[index] as u16));
-    let mut pages: Vec<DataPage> = Vec::new();
+    let mut plan = RealModePlan::default();
+    let mut operands = Vec::new();
+    let mut path_steps = 0;
+    let mut data_reads = Vec::new();
+    let code_len = code.len();
     let mut branch_targets = Vec::new();
-    let mut use_page = |address, writable| {
+    let mut use_page = |address, writable, required| {
         let gpa = address & !(PAGE_SIZE_4K - 1);
-        if let Some(page) = pages.iter_mut().find(|page| page.gpa == gpa) {
+        if !writable {
+            data_reads.push(if required {
+                address..address + 1
+            } else {
+                gpa..gpa + PAGE_SIZE_4K
+            });
+        }
+        if let Some(page) = plan.pages.iter_mut().find(|page| page.gpa == gpa) {
             page.writable |= writable;
+            page.required |= required;
+            page.required_write |= required && writable;
         } else {
-            pages.push(DataPage { gpa, writable });
+            plan.pages.push(DataPage { gpa, writable, required, required_write: required && writable });
         }
     };
     // Count all visited instructions, including both outcomes of every
     // conditional jump. Every accepted path must end in HLT.
-    for _ in 0..64 {
-        known[4] = Some(sp);
+    for _ in 0..512 {
+        path_steps += 1;
+        if path_steps > 64 {
+            return Err(reject(code, "single-path instruction budget exhausted").into());
+        }
+        known[4] = sp;
+        let start = code_len - code.len();
+        let instruction = code;
         code = match code {
-            [0xf4, ..] => {
-                let Some((target, target_ss, target_sp, target_known)) = branch_targets.pop() else {
-                    return Ok(pages);
+            [terminal @ (0xf4 | 0xcb | 0xcf), ..] => {
+                if *terminal != 0xf4 {
+                    plan.far_returns.push((start, *terminal == 0xcf));
+                }
+                let Some((target, target_ss, target_sp, target_known, target_steps)) = branch_targets.pop() else {
+                    for (offset, _) in &plan.far_returns {
+                        if data_reads.iter().any(|range| range.contains(&(first_gpa + offset))) {
+                            return Err(reject(code, "far return overlaps data read by the guest").into());
+                        }
+                        if operands.iter().any(|range: &core::ops::Range<usize>| range.contains(offset)) {
+                            return Err(reject(code, "far return overlaps an instruction operand").into());
+                        }
+                    }
+                    return Ok(plan);
                 };
                 ss = target_ss;
                 sp = target_sp;
                 known = target_known;
+                path_steps = target_steps;
                 target
             }
             [0x0f, 0xa2, rest @ ..] => {
@@ -682,9 +845,9 @@ fn smoke_data_pages(
                 known[0] = known[0].map(|ax| (ax & 0xff00) | u16::from(*low));
                 rest
             }
-            [0xe6, _, rest @ ..] | [0xee | 0xf8 | 0xf9 | 0xfc | 0xfd, rest @ ..] => rest,
+            [0xe6, _, rest @ ..] | [0xee | 0xf8 | 0xf9 | 0xfa | 0xfb | 0xfc | 0xfd, rest @ ..] => rest,
             [0xbc, low, high, rest @ ..] => {
-                sp = u16::from_le_bytes([*low, *high]);
+                sp = Some(u16::from_le_bytes([*low, *high]));
                 rest
             }
             [op @ 0xb8..=0xbf, low, high, rest @ ..] => {
@@ -696,7 +859,7 @@ fn smoke_data_pages(
                 let dest = usize::from(mod_rm & 7);
                 let value = known[usize::from((mod_rm >> 3) & 7)];
                 if dest == 4 {
-                    sp = value.ok_or(Errno::EOPNOTSUPP)?;
+                    sp = value;
                 } else {
                     known[dest] = value;
                 }
@@ -716,15 +879,15 @@ fn smoke_data_pages(
             }
             [0x8e, 0xc0..=0xc7, rest @ ..] => rest, // MOV ES, r16
             [0x8e, mod_rm @ 0xd0..=0xd7, rest @ ..] => {
-                ss = known[usize::from(mod_rm & 7)].ok_or(Errno::EOPNOTSUPP)?;
+                ss = known[usize::from(mod_rm & 7)].ok_or_else(|| reject(code, "stack segment depends on runtime data"))?;
                 rest
             }
             [0x66, 0x0f, 0xb7, mod_rm @ 0xe0..=0xe7, rest @ ..] => {
-                sp = known[usize::from(mod_rm & 7)].ok_or(Errno::EOPNOTSUPP)?;
+                sp = known[usize::from(mod_rm & 7)];
                 rest
             }
             [0xf6, 0x06, low, high, _, rest @ ..] => {
-                use_page((usize::from(ds) << 4) + usize::from(u16::from_le_bytes([*low, *high])), false);
+                use_page((usize::from(ds) << 4) + usize::from(u16::from_le_bytes([*low, *high])), false, true);
                 rest
             }
             [0x8b, mod_rm, low, high, rest @ ..]
@@ -734,47 +897,73 @@ fn smoke_data_pages(
                 if offset == u16::MAX {
                     return Err(Errno::EOPNOTSUPP.into());
                 }
-                use_page((usize::from(ds) << 4) + usize::from(offset), false);
-                use_page((usize::from(ds) << 4) + usize::from(offset) + 1, false);
+                use_page((usize::from(ds) << 4) + usize::from(offset), false, true);
+                use_page((usize::from(ds) << 4) + usize::from(offset) + 1, false, true);
                 known[usize::from((mod_rm >> 3) & 7)] = None;
                 rest
             }
             [0xc6, 0x06, low, high, _, rest @ ..] => {
-                use_page((usize::from(ds) << 4) + usize::from(u16::from_le_bytes([*low, *high])), true);
+                use_page((usize::from(ds) << 4) + usize::from(u16::from_le_bytes([*low, *high])), true, true);
                 rest
             }
             [0x1e | 0x50..=0x57, rest @ ..] | [0x68, _, _, rest @ ..] => {
-                sp = sp.wrapping_sub(2);
-                if sp == u16::MAX {
-                    return Err(Errno::EOPNOTSUPP.into());
+                sp = sp.map(|sp| sp.wrapping_sub(2));
+                if let Some(offset) = sp {
+                    if offset == u16::MAX {
+                        return Err(reject(code, "stack word crosses its segment limit").into());
+                    }
+                    let address = (usize::from(ss) << 4) + usize::from(offset);
+                    use_page(address, true, true);
+                    use_page(address + 1, true, true);
+                } else {
+                    let base = usize::from(ss) << 4;
+                    let first = base & !(PAGE_SIZE_4K - 1);
+                    for address in (first..=base + usize::from(u16::MAX)).step_by(PAGE_SIZE_4K) {
+                        use_page(address, true, false);
+                    }
                 }
-                use_page((usize::from(ss) << 4) + usize::from(sp), true);
-                use_page((usize::from(ss) << 4) + usize::from(sp) + 1, true);
                 rest
             }
             [op @ (0x58..=0x5b | 0x5d..=0x5f), rest @ ..] => {
-                if sp == u16::MAX {
-                    return Err(Errno::EOPNOTSUPP.into());
+                if let Some(offset) = sp {
+                    if offset == u16::MAX {
+                        return Err(reject(code, "stack word crosses its segment limit").into());
+                    }
+                    let address = (usize::from(ss) << 4) + usize::from(offset);
+                    use_page(address, false, true);
+                    use_page(address + 1, false, true);
+                } else {
+                    let base = usize::from(ss) << 4;
+                    let first = base & !(PAGE_SIZE_4K - 1);
+                    for address in (first..=base + usize::from(u16::MAX)).step_by(PAGE_SIZE_4K) {
+                        use_page(address, false, false);
+                    }
                 }
-                use_page((usize::from(ss) << 4) + usize::from(sp), false);
-                use_page((usize::from(ss) << 4) + usize::from(sp) + 1, false);
                 known[usize::from(op & 7)] = None;
-                sp = sp.wrapping_add(2);
+                sp = sp.map(|sp| sp.wrapping_add(2));
                 rest
             }
             // A positive short jump remains inside the verified CS range.
             [0x70..=0x7f, displacement @ 0..=127, rest @ ..] => {
                 let target = rest.get(usize::from(*displacement)..).ok_or(Errno::EOPNOTSUPP)?;
-                branch_targets.push((target, ss, sp, known));
+                branch_targets.push((target, ss, sp, known, path_steps));
                 rest
             }
             [0xeb, displacement @ 0..=127, rest @ ..] => {
                 rest.get(usize::from(*displacement)..).ok_or(Errno::EOPNOTSUPP)?
             }
-            _ => break,
+            _ => return Err(reject(code, "unsupported instruction").into()),
+        };
+        let width = match instruction[0] {
+            0xf4 | 0xcb | 0xcf => 1,
+            0xeb => 2,
+            _ => instruction.len() - code.len(),
+        };
+        if width > 1 {
+            operands.push(start + 1..start + width);
         }
     }
-    Err(Errno::EOPNOTSUPP.into())
+    Err(reject(code, "instruction budget exhausted").into())
 }
 
 impl Pollable for Endpoint {
@@ -869,8 +1058,7 @@ impl FileLike for Endpoint {
                     SET_REGS => {
                         let regs = (arg as *const Registers).vm_read(current)?;
                         // Arithmetic flags, direction flag and the fixed bit 1.
-                        const REAL_MODE_FLAGS: u64 = 0xcd7;
-                        if regs.rflags & !REAL_MODE_FLAGS != 0 || regs.rflags & 2 == 0 {
+                        if regs.rflags & !BOUNDED_GUEST_FLAGS != 0 || regs.rflags & 2 == 0 {
                             return Err(Errno::EOPNOTSUPP.into());
                         }
                         cpu.state.lock().regs = regs;

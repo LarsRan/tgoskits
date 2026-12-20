@@ -56,11 +56,13 @@ unsafe impl ControlMemory for ControlPage {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum ExitKind {
     Io { port: u16, input: bool },
     Halt,
     Cpuid,
     ReadMsr,
+    HostInterrupt,
 }
 
 pub(super) struct GuestExit {
@@ -261,6 +263,7 @@ unsafe fn run_bound(
             }
         }
         Ok(VmxExitReason::Hlt) => ExitKind::Halt,
+        Ok(VmxExitReason::ExternalInterrupt) => ExitKind::HostInterrupt,
         Ok(VmxExitReason::Cpuid) => ExitKind::Cpuid,
         Ok(VmxExitReason::MsrRead) => ExitKind::ReadMsr,
         reason => {
@@ -284,7 +287,11 @@ unsafe fn run_bound(
                 regs.rax, regs.rbx, regs.rcx, regs.rdx, regs.rsi, regs.rdi, rsp as u64, regs.rbp,
                 regs.r8, regs.r9, regs.r10, regs.r11, regs.r12, regs.r13, regs.r14, regs.r15,
             ],
-            rip: (exit.guest_rip + exit.exit_instruction_length as usize) as u64,
+            rip: if matches!(kind, ExitKind::HostInterrupt) {
+                exit.guest_rip as u64
+            } else {
+                (exit.guest_rip + exit.exit_instruction_length as usize) as u64
+            },
             rflags: rflags as u64,
         },
         segments: Segments {
@@ -336,7 +343,7 @@ unsafe fn configure(
     }
 
     for (control, required) in [
-        (VmxControl::PinBased, 0),
+        (VmxControl::PinBased, 1),
         (VmxControl::Primary, (1 << 31) | (1 << 24) | (1 << 7)),
         (VmxControl::Secondary, (1 << 1) | (1 << 7)),
         (
@@ -351,13 +358,19 @@ unsafe fn configure(
     }
     // Require unconditional I/O, MSR and HLT exits as well as EPT and
     // unrestricted real-mode execution.
+    let pin_based = controls
+        .read(VmcsControl32::PINBASED_EXEC_CONTROLS)
+        .map_err(|_| SetupError::Field)?;
+    let exit_controls = controls
+        .read(VmcsControl32::VMEXIT_CONTROLS)
+        .map_err(|_| SetupError::Field)?;
     let primary = controls
         .read(VmcsControl32::PRIMARY_PROCBASED_EXEC_CONTROLS)
         .map_err(|_| SetupError::Field)?;
     let secondary = controls
         .read(VmcsControl32::SECONDARY_PROCBASED_EXEC_CONTROLS)
         .map_err(|_| SetupError::Field)?;
-    if primary & ((1 << 31) | (1 << 24) | (1 << 7)) != (1 << 31) | (1 << 24) | (1 << 7)
+    if pin_based & 1 == 0 || exit_controls & (1 << 15) != 0 || primary & ((1 << 31) | (1 << 24) | (1 << 7)) != (1 << 31) | (1 << 24) | (1 << 7)
         || primary & (1 << 28) != 0
         || secondary & 0x82 != 0x82
     {
@@ -389,6 +402,10 @@ unsafe fn configure(
     write!(VmcsGuestNW::CR4, cr4 as usize);
     write!(VmcsGuestNW::RSP, regs.general[6] as usize);
     write!(VmcsGuestNW::RIP, regs.rip as usize);
+    // A guest fault must exit before following an unchecked interrupt vector.
+    // Physical IRQs exit without acknowledgment and the host handles them
+    // after its interrupt state is restored.
+    write!(VmcsControl32::EXCEPTION_BITMAP, u32::MAX);
     write!(VmcsGuestNW::RFLAGS, regs.rflags as usize);
     write!(VmcsGuestNW::DR7, 0x400);
     write!(VmcsControlNW::CR0_GUEST_HOST_MASK, 0);

@@ -122,6 +122,20 @@ impl IrqChip {
         }
     }
 
+    pub(super) fn deliver_pic_interrupt(
+        &self,
+        deliver: impl FnOnce(u8) -> StarryResult,
+    ) -> StarryResult<bool> {
+        let Some(claim) = self.pic.claim_pending_interrupt() else {
+            return Ok(false);
+        };
+        if let Err(error) = deliver(claim.vector()) {
+            self.pic.restore_interrupt(claim);
+            return Err(error);
+        }
+        Ok(true)
+    }
+
     pub(super) fn pulse_timer(&self) {
         let mut inputs = self.inputs.lock_irqsave();
         if inputs.high & 1 == 0 {
