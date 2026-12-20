@@ -181,6 +181,7 @@ struct CpuState {
     pending_io_read: bool,
     selectors: Option<[u16; 6]>,
     protected32: bool,
+    gdtr: (usize, u16),
     lapic: Option<Lapic>,
     cpuid: Cpuid,
     msrs: Msrs,
@@ -372,6 +373,7 @@ impl Vm {
                     pending_io_read: false,
                     selectors: None,
                     protected32: false,
+                    gdtr: (0, u16::MAX),
                     cpuid: Cpuid::new(),
                     msrs: Msrs::new(),
                     lapic: state.irqchip.as_ref().map(Lapic::new).transpose()?,
@@ -446,8 +448,11 @@ impl Cpu {
         let pages = if state.protected32 {
             validate_protected32_code(code)?;
             Vec::new()
+        } else if code.starts_with(&[0x0f, 0x01, 0x16]) {
+            validate_protected32_transition(&bytes, start, end, gpa, selectors[1])?;
+            Vec::new()
         } else {
-            smoke_data_pages(code, selectors, state.regs.general[6])?
+            smoke_data_pages(code, selectors, &state.regs)?
         };
         let mut data = Vec::with_capacity(pages.len());
         for access in pages {
@@ -475,13 +480,18 @@ impl Cpu {
                 &page,
                 gpa,
                 &state.regs,
-                state.selectors.expect("selectors validated"),
-                state.protected32,
+                vmx::Segments {
+                    selectors: state.selectors.expect("selectors validated"),
+                    protected32: state.protected32,
+                    gdtr: state.gdtr,
+                },
                 &pin,
                 &data,
             )?;
             state.regs = exit.regs;
-            state.selectors = Some(exit.selectors);
+            state.selectors = Some(exit.segments.selectors);
+            state.protected32 = exit.segments.protected32;
+            state.gdtr = exit.segments.gdtr;
             let (port, input) = match exit.kind {
                 vmx::ExitKind::Io { port, input } => (port, input),
                 vmx::ExitKind::Cpuid => {
@@ -547,6 +557,56 @@ impl Cpu {
     }
 }
 
+// The transition runs in hardware on the immutable instruction page. Before
+// enabling it, validate the CR0 operation, both descriptors, and the bounded
+// code at the far target. The descriptor accessed bits must already be set.
+fn validate_protected32_transition(
+    page: &[u8],
+    start: usize,
+    end: usize,
+    gpa: usize,
+    ds: u16,
+) -> StarryResult {
+    let code = &page[start..end];
+    let [
+        0x0f, 0x01, 0x16, gdtr_lo, gdtr_hi, // LGDT m16&24
+        0x0f, 0x20, 0xc0,                  // MOV EAX, CR0
+        0x66, 0x83, 0xc8, 0x01,            // OR EAX, 1
+        0x0f, 0x22, 0xc0,                  // MOV CR0, EAX
+        0xea, ip_lo, ip_hi, 0x08, 0x00,    // LJMP 8:offset
+        ..
+    ] = code else {
+        return Err(Errno::EOPNOTSUPP.into());
+    };
+    let gdtr_offset = u16::from_le_bytes([*gdtr_lo, *gdtr_hi]);
+    if gdtr_offset > u16::MAX - 5 {
+        return Err(Errno::EOPNOTSUPP.into());
+    }
+    let gdtr = (usize::from(ds) << 4) + usize::from(gdtr_offset);
+    let gdtr = gdtr.checked_sub(gpa).ok_or(Errno::EOPNOTSUPP)?;
+    let Some([23, 0, base_lo, base_mid, base_hi, _]) = page.get(gdtr..gdtr + 6) else {
+        return Err(Errno::EOPNOTSUPP.into());
+    };
+    let gdt_base = u32::from_le_bytes([*base_lo, *base_mid, *base_hi, 0]) as usize;
+    let gdt = gdt_base.checked_sub(gpa).ok_or(Errno::EOPNOTSUPP)?;
+    let flat_gdt = [0u64, 0x00cf_9b00_0000_ffff, 0x00cf_9300_0000_ffff];
+    if page.get(gdt..gdt + 24) != Some(bytemuck::cast_slice(&flat_gdt)) {
+        return Err(Errno::EOPNOTSUPP.into());
+    }
+
+    let target = usize::from(u16::from_le_bytes([*ip_lo, *ip_hi]));
+    let offset = target.checked_sub(gpa).ok_or(Errno::EOPNOTSUPP)?;
+    let Some([
+        0x66, 0xb8, 0x10, 0x00,             // MOV AX, 16
+        0x8e, 0xd8, 0x8e, 0xc0,             // MOV DS/ES, AX
+        0x8e, 0xe0, 0x8e, 0xe8, 0x8e, 0xd0, // MOV FS/GS/SS, AX
+        rest @ ..
+    ]) = page.get(offset..) else {
+        return Err(Errno::EOPNOTSUPP.into());
+    };
+    validate_protected32_code(rest)
+}
+
 // In flat protected mode the default operand size is 32 bits. Keep a
 // separate decoder so the bounded real-mode memory rules cannot be applied
 // to an instruction with different address or operand sizes.
@@ -569,16 +629,18 @@ struct DataPage {
 }
 
 // Validate the bounded program and collect the pages it can address.
-// DS/SS are kept fixed here and only instructions with statically known stack
-// effects are allowed. The immutable code page is mapped separately.
+// Track register values only where needed to calculate stack addresses.
+// Any instruction that makes such a value unknown must invalidate it.
 fn smoke_data_pages(
     mut code: &[u8],
     selectors: [u16; 6],
-    rsp: u64,
+    regs: &Registers,
 ) -> StarryResult<Vec<DataPage>> {
-    let ds = usize::from(selectors[1]) << 4;
-    let ss = usize::from(selectors[5]) << 4;
-    let mut sp = rsp as u16;
+    let ds = selectors[1];
+    let mut ss = selectors[5];
+    let mut sp = regs.general[6] as u16;
+    // KVM's register order differs from x86 ModR/M encoding.
+    let mut known = [0, 2, 3, 1, 6, 7, 4, 5].map(|index| Some(regs.general[index] as u16));
     let mut pages: Vec<DataPage> = Vec::new();
     let mut branch_targets = Vec::new();
     let mut use_page = |address, writable| {
@@ -592,36 +654,77 @@ fn smoke_data_pages(
     // Count all visited instructions, including both outcomes of every
     // conditional jump. Every accepted path must end in HLT.
     for _ in 0..64 {
+        known[4] = Some(sp);
         code = match code {
             [0xf4, ..] => {
-                let Some((target, target_sp)) = branch_targets.pop() else {
+                let Some((target, target_ss, target_sp, target_known)) = branch_targets.pop() else {
                     return Ok(pages);
                 };
+                ss = target_ss;
                 sp = target_sp;
+                known = target_known;
                 target
             }
-            // CPUID and RDMSR exit. FNSTSW AX only reads the reset x87 state.
-            [0x0f, 0xa2 | 0x32, rest @ ..] | [0xdf, 0xe0, rest @ ..] => rest,
-            // Byte PIO and flag updates that cannot enable interrupts.
-            [0xb0 | 0xe4 | 0xe6, _, rest @ ..]
-            | [0xec | 0xee | 0xf8 | 0xf9 | 0xfc | 0xfd, rest @ ..] => rest,
+            [0x0f, 0xa2, rest @ ..] => {
+                known[..4].fill(None);
+                rest
+            }
+            [0x0f, 0x32, rest @ ..] => {
+                known[0] = None;
+                known[2] = None;
+                rest
+            }
+            [0xe4, _, rest @ ..] | [0xec, rest @ ..] | [0xdf, 0xe0, rest @ ..] => {
+                known[0] = None;
+                rest
+            }
+            [0xb0, low, rest @ ..] => {
+                known[0] = known[0].map(|ax| (ax & 0xff00) | u16::from(*low));
+                rest
+            }
+            [0xe6, _, rest @ ..] | [0xee | 0xf8 | 0xf9 | 0xfc | 0xfd, rest @ ..] => rest,
             [0xbc, low, high, rest @ ..] => {
                 sp = u16::from_le_bytes([*low, *high]);
                 rest
             }
-            [0xb8..=0xbf, _, _, rest @ ..] => rest,
+            [op @ 0xb8..=0xbf, low, high, rest @ ..] => {
+                known[usize::from(op - 0xb8)] = Some(u16::from_le_bytes([*low, *high]));
+                rest
+            }
             [0x39 | 0x3b, 0xc0..=0xff, rest @ ..] => rest,
-            // Direct register operands only. Arithmetic must not alter SP,
-            // since the validator tracks the stack addresses independently.
-            [0x31 | 0x89, mod_rm @ 0xc0..=0xff, rest @ ..]
+            [0x89, mod_rm @ 0xc0..=0xff, rest @ ..] => {
+                let dest = usize::from(mod_rm & 7);
+                let value = known[usize::from((mod_rm >> 3) & 7)];
+                if dest == 4 {
+                    sp = value.ok_or(Errno::EOPNOTSUPP)?;
+                } else {
+                    known[dest] = value;
+                }
+                rest
+            }
+            [0x31, mod_rm @ 0xc0..=0xff, rest @ ..]
             | [0x81, mod_rm @ 0xc0..=0xff, _, _, rest @ ..]
-            | [0x83, mod_rm @ 0xc0..=0xff, _, rest @ ..]
-                if mod_rm & 7 != 4 => rest,
-            // MOV from DS/SS into a GPR other than SP, or MOV a GPR into ES.
-            [0x8c, 0xd0..=0xd3 | 0xd5..=0xd7 | 0xd8..=0xdb | 0xdd..=0xdf, rest @ ..]
-            | [0x8e, 0xc0..=0xc7, rest @ ..] => rest,
+            | [0x83, mod_rm @ 0xc0..=0xff, _, rest @ ..] if mod_rm & 7 != 4 => {
+                known[usize::from(mod_rm & 7)] = None;
+                rest
+            }
+            // MOV from SS or DS into a register other than SP.
+            [0x8c, mod_rm @ (0xd0..=0xd3 | 0xd5..=0xd7 | 0xd8..=0xdb | 0xdd..=0xdf), rest @ ..] => {
+                let segment = if mod_rm & 8 == 0 { ss } else { ds };
+                known[usize::from(mod_rm & 7)] = Some(segment);
+                rest
+            }
+            [0x8e, 0xc0..=0xc7, rest @ ..] => rest, // MOV ES, r16
+            [0x8e, mod_rm @ 0xd0..=0xd7, rest @ ..] => {
+                ss = known[usize::from(mod_rm & 7)].ok_or(Errno::EOPNOTSUPP)?;
+                rest
+            }
+            [0x66, 0x0f, 0xb7, mod_rm @ 0xe0..=0xe7, rest @ ..] => {
+                sp = known[usize::from(mod_rm & 7)].ok_or(Errno::EOPNOTSUPP)?;
+                rest
+            }
             [0xf6, 0x06, low, high, _, rest @ ..] => {
-                use_page(ds + usize::from(u16::from_le_bytes([*low, *high])), false);
+                use_page((usize::from(ds) << 4) + usize::from(u16::from_le_bytes([*low, *high])), false);
                 rest
             }
             [0x8b, mod_rm, low, high, rest @ ..]
@@ -631,12 +734,13 @@ fn smoke_data_pages(
                 if offset == u16::MAX {
                     return Err(Errno::EOPNOTSUPP.into());
                 }
-                use_page(ds + usize::from(offset), false);
-                use_page(ds + usize::from(offset) + 1, false);
+                use_page((usize::from(ds) << 4) + usize::from(offset), false);
+                use_page((usize::from(ds) << 4) + usize::from(offset) + 1, false);
+                known[usize::from((mod_rm >> 3) & 7)] = None;
                 rest
             }
             [0xc6, 0x06, low, high, _, rest @ ..] => {
-                use_page(ds + usize::from(u16::from_le_bytes([*low, *high])), true);
+                use_page((usize::from(ds) << 4) + usize::from(u16::from_le_bytes([*low, *high])), true);
                 rest
             }
             [0x1e | 0x50..=0x57, rest @ ..] | [0x68, _, _, rest @ ..] => {
@@ -644,23 +748,24 @@ fn smoke_data_pages(
                 if sp == u16::MAX {
                     return Err(Errno::EOPNOTSUPP.into());
                 }
-                use_page(ss + usize::from(sp), true);
-                use_page(ss + usize::from(sp) + 1, true);
+                use_page((usize::from(ss) << 4) + usize::from(sp), true);
+                use_page((usize::from(ss) << 4) + usize::from(sp) + 1, true);
                 rest
             }
-            [0x58..=0x5b | 0x5d..=0x5f, rest @ ..] => {
+            [op @ (0x58..=0x5b | 0x5d..=0x5f), rest @ ..] => {
                 if sp == u16::MAX {
                     return Err(Errno::EOPNOTSUPP.into());
                 }
-                use_page(ss + usize::from(sp), false);
-                use_page(ss + usize::from(sp) + 1, false);
+                use_page((usize::from(ss) << 4) + usize::from(sp), false);
+                use_page((usize::from(ss) << 4) + usize::from(sp) + 1, false);
+                known[usize::from(op & 7)] = None;
                 sp = sp.wrapping_add(2);
                 rest
             }
             // A positive short jump remains inside the verified CS range.
             [0x70..=0x7f, displacement @ 0..=127, rest @ ..] => {
                 let target = rest.get(usize::from(*displacement)..).ok_or(Errno::EOPNOTSUPP)?;
-                branch_targets.push((target, sp));
+                branch_targets.push((target, ss, sp, known));
                 rest
             }
             [0xeb, displacement @ 0..=127, rest @ ..] => {
@@ -774,7 +879,10 @@ impl FileLike for Endpoint {
                     GET_SREGS => {
                         let snapshot = {
                             let state = cpu.state.lock();
-                            sregs(state.selectors, state.protected32)
+                            let mut regs = sregs(state.selectors, state.protected32);
+                            regs[24] = state.gdtr.0 as u64;
+                            regs[25] = u64::from(state.gdtr.1);
+                            regs
                         };
                         vm_write_slice(current, arg as *mut u64, &snapshot)?;
                         Ok(0)
@@ -793,6 +901,7 @@ impl FileLike for Endpoint {
                         let mut state = cpu.state.lock();
                         state.selectors = Some(selectors);
                         state.protected32 = protected32;
+                        state.gdtr = (0, u16::MAX);
                         Ok(0)
                     }
                     GET_MSRS => {

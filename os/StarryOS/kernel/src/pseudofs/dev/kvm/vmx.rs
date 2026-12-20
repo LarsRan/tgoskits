@@ -8,7 +8,7 @@ use ax_cpu::{
     paging::{EptEntry, EptFlags, EptMemoryType, PageTableEntry},
     virtualization::{
         Backend, ControlMemory, EptPointer, Exit, GuestXstate, PerCpu, StateMemory, Vcpu,
-        VcpuControlMemory, VmcsControl32, VmcsControl64, VmcsGuest16, VmcsGuest32, VmcsGuest64,
+        VcpuControlMemory, VmcsControl32, VmcsControl64, VmcsControlNW, VmcsGuest16, VmcsGuest32, VmcsGuest64,
         VmcsGuestNW, VmxControl, VmxControlMemory, VmxControls, VmxExitReason, XstateLayout,
     },
 };
@@ -66,7 +66,14 @@ pub(super) enum ExitKind {
 pub(super) struct GuestExit {
     pub(super) kind: ExitKind,
     pub(super) regs: Registers,
+    pub(super) segments: Segments,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Segments {
     pub(super) selectors: [u16; 6],
+    pub(super) protected32: bool,
+    pub(super) gdtr: (usize, u16),
 }
 
 pub(super) struct RamPage {
@@ -79,8 +86,7 @@ pub(super) fn run(
     memory: &GlobalPage,
     code_gpa: usize,
     regs: &Registers,
-    selectors: [u16; 6],
-    protected32: bool,
+    segments: Segments,
     mm: &MmPin,
     data: &[RamPage],
 ) -> StarryResult<GuestExit> {
@@ -173,7 +179,7 @@ pub(super) fn run(
         cpu.enable().map_err(|_| Errno::EIO)?;
         let result = match guest.bind() {
             Ok(()) => {
-                let result = run_bound(&mut guest, tables[0].physical_address(), regs, selectors, protected32);
+                let result = run_bound(&mut guest, tables[0].physical_address(), regs, segments);
                 guest
                     .unbind()
                     .expect("retire the exclusive VMCS before VMXOFF");
@@ -209,8 +215,7 @@ unsafe fn run_bound(
     guest: &mut Vcpu<ControlPage>,
     root: PhysAddr,
     regs: &Registers,
-    selectors: [u16; 6],
-    protected32: bool,
+    segments: Segments,
 ) -> StarryResult<GuestExit> {
     let guest_regs = guest.registers_mut();
     [
@@ -228,7 +233,7 @@ unsafe fn run_bound(
     ] = regs.general[8..].try_into().expect("eight extended registers");
     let controls = guest.vmx_controls_mut().expect("Intel vCPU");
     // SAFETY: this is the live binding of the pinned VMX CPU.
-    if let Err(error) = unsafe { configure(controls, root, regs, selectors, protected32) } {
+    if let Err(error) = unsafe { configure(controls, root, regs, segments) } {
         warn!("KVM VMCS setup failed: {error:?}");
         return Err(Errno::EIO.into());
     }
@@ -282,7 +287,14 @@ unsafe fn run_bound(
             rip: (exit.guest_rip + exit.exit_instruction_length as usize) as u64,
             rflags: rflags as u64,
         },
-        selectors: [selector(cs)?, selector(ds)?, selector(es)?, selector(fs)?, selector(gs)?, selector(ss)?],
+        segments: Segments {
+            selectors: [selector(cs)?, selector(ds)?, selector(es)?, selector(fs)?, selector(gs)?, selector(ss)?],
+            protected32: controls.read(VmcsGuestNW::CR0).map_err(|_| Errno::EIO)? & 1 != 0,
+            gdtr: (
+                controls.read(VmcsGuestNW::GDTR_BASE).map_err(|_| Errno::EIO)?,
+                controls.read(VmcsGuest32::GDTR_LIMIT).map_err(|_| Errno::EIO)? as u16,
+            ),
+        },
     })
 }
 
@@ -298,9 +310,9 @@ unsafe fn configure(
     controls: &mut VmxControls<ControlPage>,
     root: PhysAddr,
     regs: &Registers,
-    selectors: [u16; 6],
-    protected32: bool,
+    segments: Segments,
 ) -> Result<(), SetupError> {
+    let Segments { selectors, protected32, gdtr } = segments;
     macro_rules! write {
         ($field:expr, $value:expr) => {
             controls
@@ -379,7 +391,9 @@ unsafe fn configure(
     write!(VmcsGuestNW::RIP, regs.rip as usize);
     write!(VmcsGuestNW::RFLAGS, regs.rflags as usize);
     write!(VmcsGuestNW::DR7, 0x400);
-    write!(VmcsGuest32::GDTR_LIMIT, 0xffff);
+    write!(VmcsControlNW::CR0_GUEST_HOST_MASK, 0);
+    write!(VmcsGuestNW::GDTR_BASE, gdtr.0);
+    write!(VmcsGuest32::GDTR_LIMIT, u32::from(gdtr.1));
     write!(VmcsGuest32::IDTR_LIMIT, 0xffff);
     write!(VmcsGuest64::LINK_PTR, u64::MAX);
     write!(VmcsGuest64::IA32_PAT, pat);
