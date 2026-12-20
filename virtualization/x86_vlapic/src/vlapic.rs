@@ -1173,7 +1173,7 @@ mod vlapic_tests {
 
     fn new_vlapic(vcpu_id: X86VcpuId) -> VirtualApicRegs<TestHost> {
         let runtime = <TestHost as X86VlapicHostOps>::unbound_runtime(0, vcpu_id);
-        VirtualApicRegs::new(runtime, 0, vcpu_id)
+        VirtualApicRegs::try_new(runtime, 0, vcpu_id).expect("allocate test virtual APIC")
     }
 
     /// Vectors below 32 live in ISR[0]; accepting one must become the
