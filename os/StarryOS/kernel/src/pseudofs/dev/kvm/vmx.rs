@@ -65,12 +65,11 @@ pub(super) enum ExitKind {
 
 pub(super) struct GuestExit {
     pub(super) kind: ExitKind,
-    pub(super) general: [u64; 4],
-    pub(super) rip: usize,
+    pub(super) regs: Registers,
+    pub(super) selectors: [u16; 6],
 }
 
-pub(super) struct RamPage<'a> {
-    pub(super) mm: &'a MmPin,
+pub(super) struct RamPage {
     pub(super) address: VirtAddr,
     pub(super) gpa: usize,
 }
@@ -80,7 +79,8 @@ pub(super) fn run(
     code_gpa: usize,
     regs: &Registers,
     selectors: [u16; 6],
-    data: Option<&RamPage<'_>>,
+    mm: &MmPin,
+    data: &[RamPage],
 ) -> StarryResult<GuestExit> {
     if !available() {
         return Err(Errno::ENODEV.into());
@@ -128,33 +128,35 @@ pub(super) fn run(
     // Rechecking both VMA and PTE under the lock rejects remaps and COW changes
     // that occurred after the faultable preparation. Only anonymous RAM is
     // eligible here, so the retained PTE cannot refer to a device or file cache.
-    let mm_guard = data.map(|page| page.mm.lock());
-    if let Some((data, mm)) = data.zip(mm_guard.as_ref()) {
-        let vma = mm.find_area_snapshot(data.address).ok_or(Errno::EFAULT)?;
-        let (physical, flags) = mm.query_mapping(data.address).ok_or(Errno::EFAULT)?;
-        if !matches!(*vma.group.source, MappingSource::Anonymous(_))
-            || !vma.rights.contains(MappingFlags::USER | MappingFlags::WRITE)
-            || !flags.contains(MappingFlags::USER | MappingFlags::WRITE)
-        {
-            return Err(Errno::EFAULT.into());
+    let mm_guard = (!data.is_empty()).then(|| mm.lock());
+    if let Some(mm) = &mm_guard {
+        for data in data {
+            let vma = mm.find_area_snapshot(data.address).ok_or(Errno::EFAULT)?;
+            let (physical, flags) = mm.query_mapping(data.address).ok_or(Errno::EFAULT)?;
+            if !matches!(*vma.group.source, MappingSource::Anonymous(_))
+                || !vma.rights.contains(MappingFlags::USER | MappingFlags::WRITE)
+                || !flags.contains(MappingFlags::USER | MappingFlags::WRITE)
+            {
+                return Err(Errno::EFAULT.into());
+            }
+            write_entry(
+                &mut tables[3],
+                data.gpa / PAGE_SIZE_4K,
+                EptEntry::new_page(
+                    physical.into(),
+                    (EptFlags::READ | EptFlags::WRITE).with_memory_type(EptMemoryType::WriteBack),
+                    false,
+                ),
+            );
         }
-        write_entry(
-            &mut tables[3],
-            data.gpa / PAGE_SIZE_4K,
-            EptEntry::new_page(
-                physical.into(),
-                (EptFlags::READ | EptFlags::WRITE).with_memory_type(EptMemoryType::WriteBack),
-                false,
-            ),
-        );
     }
 
     let _pin = PreemptIrqSaveGuard::new();
     // SAFETY: the guard pins the host CPU and masks IRQs throughout all VMX
     // transitions. There are no other VMX consumers on this Starry kernel.
     // The VMCS, EPT tables, register storage and guest RAM outlive every entry.
-    // The caller admits only a bounded straight-line program and EPT exposes
-    // its read-only code and an optional non-executable data page. The data
+    // The caller admits only a bounded program and EPT exposes its read-only
+    // code and validated non-executable data pages. The data
     // PTE remains live under mm_guard. CPUID, I/O and MSRs always exit.
     unsafe {
         ax_cpu::boot::authorize_vmx().map_err(|_| Errno::ENODEV)?;
@@ -211,6 +213,10 @@ unsafe fn run_bound(
         guest_regs.rdi,
     ] = regs.general[..6].try_into().expect("six general registers");
     guest_regs.rbp = regs.general[7];
+    [
+        guest_regs.r8, guest_regs.r9, guest_regs.r10, guest_regs.r11,
+        guest_regs.r12, guest_regs.r13, guest_regs.r14, guest_regs.r15,
+    ] = regs.general[8..].try_into().expect("eight extended registers");
     let controls = guest.vmx_controls_mut().expect("Intel vCPU");
     // SAFETY: this is the live binding of the pinned VMX CPU.
     if let Err(error) = unsafe { configure(controls, root, regs, selectors) } {
@@ -249,10 +255,25 @@ unsafe fn run_bound(
         }
     };
     let regs = guest.registers();
+    let controls = guest.vmx_controls().expect("Intel vCPU");
+    let rsp = controls.read(VmcsGuestNW::RSP).map_err(|_| Errno::EIO)?;
+    let rflags = controls.read(VmcsGuestNW::RFLAGS).map_err(|_| Errno::EIO)?;
+    let [cs, ds, es, fs, gs, ss] = [
+        VmcsGuest16::CS_SELECTOR, VmcsGuest16::DS_SELECTOR, VmcsGuest16::ES_SELECTOR,
+        VmcsGuest16::FS_SELECTOR, VmcsGuest16::GS_SELECTOR, VmcsGuest16::SS_SELECTOR,
+    ];
+    let selector = |field| controls.read(field).map_err(|_| Errno::EIO);
     Ok(GuestExit {
         kind,
-        general: [regs.rax, regs.rbx, regs.rcx, regs.rdx],
-        rip: exit.guest_rip + exit.exit_instruction_length as usize,
+        regs: Registers {
+            general: [
+                regs.rax, regs.rbx, regs.rcx, regs.rdx, regs.rsi, regs.rdi, rsp as u64, regs.rbp,
+                regs.r8, regs.r9, regs.r10, regs.r11, regs.r12, regs.r13, regs.r14, regs.r15,
+            ],
+            rip: (exit.guest_rip + exit.exit_instruction_length as usize) as u64,
+            rflags: rflags as u64,
+        },
+        selectors: [selector(cs)?, selector(ds)?, selector(es)?, selector(fs)?, selector(gs)?, selector(ss)?],
     })
 }
 

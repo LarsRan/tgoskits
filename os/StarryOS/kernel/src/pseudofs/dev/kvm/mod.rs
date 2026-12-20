@@ -429,34 +429,39 @@ impl Cpu {
         page.as_slice_mut().copy_from_slice(&bytes);
         let start = instruction - gpa;
         let end = (start + (usize::from(u16::MAX) + 1 - rip)).min(PAGE_SIZE_4K);
-        let data_gpa = smoke_data_page(&bytes[start..end], usize::from(selectors[1]) << 4)?;
-        let data = if let Some(data_gpa) = data_gpa {
+        let data_gpas = smoke_data_pages(&bytes[start..end], selectors, state.regs.general[6])?;
+        let mut data = Vec::with_capacity(data_gpas.len());
+        for data_gpa in data_gpas {
             if data_gpa == gpa || data_gpa >= ram.size {
                 return Err(Errno::EOPNOTSUPP.into());
             }
             let address = ram.userspace_addr + data_gpa;
             prepare_user_write(current, address, PAGE_SIZE_4K)?;
-            Some(vmx::RamPage {
-                mm: &pin,
+            data.push(vmx::RamPage {
                 address: VirtAddr::from(address),
                 gpa: data_gpa,
-            })
-        } else {
-            None
-        };
+            });
+        }
         let exit = loop {
-            let exit = vmx::run(&page, gpa, &state.regs, selectors, data.as_ref())?;
-            state.regs.rip = exit.rip as u64;
-            state.regs.general[..4].copy_from_slice(&exit.general);
+            let exit = vmx::run(
+                &page,
+                gpa,
+                &state.regs,
+                state.selectors.expect("selectors validated"),
+                &pin,
+                &data,
+            )?;
+            state.regs = exit.regs;
+            state.selectors = Some(exit.selectors);
             let (port, input) = match exit.kind {
                 vmx::ExitKind::Io { port, input } => (port, input),
                 vmx::ExitKind::Cpuid => {
-                    let result = state.cpuid.result(exit.general[0] as u32);
+                    let result = state.cpuid.result(exit.regs.general[0] as u32);
                     state.regs.general[..4].copy_from_slice(&result);
                     continue;
                 }
                 vmx::ExitKind::ReadMsr => {
-                    let value = state.msrs.read(exit.general[2] as u32).ok_or(Errno::EOPNOTSUPP)?;
+                    let value = state.msrs.read(exit.regs.general[2] as u32).ok_or(Errno::EOPNOTSUPP)?;
                     state.regs.general[0] = value & u64::from(u32::MAX);
                     state.regs.general[3] = value >> 32;
                     continue;
@@ -468,21 +473,21 @@ impl Cpu {
                 if input {
                     Some(chip.read_port(port)?)
                 } else {
-                    chip.write_port(port, exit.general[0] as u8)?;
+                    chip.write_port(port, exit.regs.general[0] as u8)?;
                     None
                 }
             } else if let Some(pit) = pit.as_ref().filter(|_| Pit::contains_port(port)) {
                 if input {
                     Some(pit.read_port(port)?)
                 } else {
-                    pit.write_port(port, exit.general[0] as u8)?;
+                    pit.write_port(port, exit.regs.general[0] as u8)?;
                     None
                 }
             } else {
                 break exit;
             };
             if let Some(data) = read {
-                state.regs.general[0] = (exit.general[0] & !0xff) | u64::from(data);
+                state.regs.general[0] = (exit.regs.general[0] & !0xff) | u64::from(data);
             }
         };
         // Only this vCPU's lock permits kernel writes. The page is initialized
@@ -503,7 +508,7 @@ impl Cpu {
             write(34, &port.to_le_bytes());
             write(36, &1u32.to_le_bytes());
             write(40, &(RUN_DATA as u64).to_le_bytes());
-            write(RUN_DATA, &[if input { 0 } else { exit.general[0] as u8 }]);
+            write(RUN_DATA, &[if input { 0 } else { exit.regs.general[0] as u8 }]);
             2u32 // KVM_EXIT_IO
         } else {
             5u32 // KVM_EXIT_HLT
@@ -513,30 +518,63 @@ impl Cpu {
     }
 }
 
-// Validate the bounded instruction stream. The code page stays immutable and
-// only one separate data page can be exposed to guest writes.
-fn smoke_data_page(mut code: &[u8], ds_base: usize) -> StarryResult<Option<usize>> {
-    let mut data_page = None;
+// Validate the bounded program and collect the writable pages it can address.
+// DS/SS are kept fixed here and only instructions with statically known stack
+// effects are allowed. The immutable code page is mapped separately.
+fn smoke_data_pages(
+    mut code: &[u8],
+    selectors: [u16; 6],
+    rsp: u64,
+) -> StarryResult<Vec<usize>> {
+    let ds = usize::from(selectors[1]) << 4;
+    let ss = usize::from(selectors[5]) << 4;
+    let mut sp = rsp as u16;
+    let mut pages = Vec::new();
+    let mut use_page = |address| {
+        let page = address & !(PAGE_SIZE_4K - 1);
+        if !pages.contains(&page) {
+            pages.push(page);
+        }
+    };
     for _ in 0..16 {
         code = match code {
-            [0xf4, ..] => return Ok(data_page),
+            [0xf4, ..] => return Ok(pages),
             // CPUID and RDMSR exit. FNSTSW AX only reads the reset x87 state.
             [0x0f, 0xa2 | 0x32, rest @ ..] | [0xdf, 0xe0, rest @ ..] => rest,
-            [0xb0 | 0xe6, _, rest @ ..] => rest,
-            // MOV DX, imm16 and OUT DX, AL can address a userspace serial port.
-            [0xba, _, _, rest @ ..] | [0xee, rest @ ..] => rest,
-            [0xc6, 0x06, low, high, _, rest @ ..] => {
-                let address = ds_base + usize::from(u16::from_le_bytes([*low, *high]));
-                let page = address & !(PAGE_SIZE_4K - 1);
-                if data_page.is_some_and(|previous| previous != page) {
-                    return Err(Errno::EOPNOTSUPP.into());
-                }
-                data_page = Some(page);
+            // Byte PIO and flag updates that cannot enable interrupts.
+            [0xb0 | 0xe4 | 0xe6, _, rest @ ..]
+            | [0xec | 0xee | 0xf8 | 0xf9 | 0xfc | 0xfd, rest @ ..] => rest,
+            [0xbc, low, high, rest @ ..] => {
+                sp = u16::from_le_bytes([*low, *high]);
                 rest
             }
-            [0xe4, _, rest @ ..] | [0xec, rest @ ..] => rest,
-            // A positive short jump remains acyclic and inside the verified
-            // portion of the current CS and instruction page.
+            [0xb8..=0xbf, _, _, rest @ ..] => rest,
+            // MOV from DS/SS into a GPR other than SP, or MOV a GPR into ES.
+            [0x8c, 0xd0..=0xd3 | 0xd5..=0xd7 | 0xd8..=0xdb | 0xdd..=0xdf, rest @ ..]
+            | [0x8e, 0xc0..=0xc7, rest @ ..] => rest,
+            [0xc6, 0x06, low, high, _, rest @ ..] => {
+                use_page(ds + usize::from(u16::from_le_bytes([*low, *high])));
+                rest
+            }
+            [0x1e | 0x50..=0x57, rest @ ..] | [0x68, _, _, rest @ ..] => {
+                sp = sp.wrapping_sub(2);
+                if sp == u16::MAX {
+                    return Err(Errno::EOPNOTSUPP.into());
+                }
+                use_page(ss + usize::from(sp));
+                use_page(ss + usize::from(sp) + 1);
+                rest
+            }
+            [0x58..=0x5b | 0x5d..=0x5f, rest @ ..] => {
+                if sp == u16::MAX {
+                    return Err(Errno::EOPNOTSUPP.into());
+                }
+                use_page(ss + usize::from(sp));
+                use_page(ss + usize::from(sp) + 1);
+                sp = sp.wrapping_add(2);
+                rest
+            }
+            // A positive short jump remains inside the verified CS range.
             [0xeb, displacement @ 0..=127, rest @ ..] => {
                 rest.get(usize::from(*displacement)..).ok_or(Errno::EOPNOTSUPP)?
             }
@@ -637,7 +675,7 @@ impl FileLike for Endpoint {
                     }
                     SET_REGS => {
                         let regs = (arg as *const Registers).vm_read(current)?;
-                        if regs.rflags != 2 || regs.general[8..].iter().any(|&value| value != 0) {
+                        if regs.rflags & !0x403 != 0 || regs.rflags & 2 == 0 {
                             return Err(Errno::EOPNOTSUPP.into());
                         }
                         cpu.state.lock().regs = regs;
