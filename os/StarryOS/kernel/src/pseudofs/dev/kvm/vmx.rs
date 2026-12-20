@@ -80,6 +80,7 @@ pub(super) fn run(
     code_gpa: usize,
     regs: &Registers,
     selectors: [u16; 6],
+    protected32: bool,
     mm: &MmPin,
     data: &[RamPage],
 ) -> StarryResult<GuestExit> {
@@ -172,7 +173,7 @@ pub(super) fn run(
         cpu.enable().map_err(|_| Errno::EIO)?;
         let result = match guest.bind() {
             Ok(()) => {
-                let result = run_bound(&mut guest, tables[0].physical_address(), regs, selectors);
+                let result = run_bound(&mut guest, tables[0].physical_address(), regs, selectors, protected32);
                 guest
                     .unbind()
                     .expect("retire the exclusive VMCS before VMXOFF");
@@ -209,6 +210,7 @@ unsafe fn run_bound(
     root: PhysAddr,
     regs: &Registers,
     selectors: [u16; 6],
+    protected32: bool,
 ) -> StarryResult<GuestExit> {
     let guest_regs = guest.registers_mut();
     [
@@ -226,7 +228,7 @@ unsafe fn run_bound(
     ] = regs.general[8..].try_into().expect("eight extended registers");
     let controls = guest.vmx_controls_mut().expect("Intel vCPU");
     // SAFETY: this is the live binding of the pinned VMX CPU.
-    if let Err(error) = unsafe { configure(controls, root, regs, selectors) } {
+    if let Err(error) = unsafe { configure(controls, root, regs, selectors, protected32) } {
         warn!("KVM VMCS setup failed: {error:?}");
         return Err(Errno::EIO.into());
     }
@@ -297,6 +299,7 @@ unsafe fn configure(
     root: PhysAddr,
     regs: &Registers,
     selectors: [u16; 6],
+    protected32: bool,
 ) -> Result<(), SetupError> {
     macro_rules! write {
         ($field:expr, $value:expr) => {
@@ -306,12 +309,17 @@ unsafe fn configure(
         };
     }
     macro_rules! segment {
-        ($selector:ident, $base:ident, $limit:ident, $rights:ident, $access:expr, $value:expr) => {{
+        ($selector:ident, $base:ident, $limit:ident, $rights:ident, $access:expr, $value:expr, $flat:expr) => {{
             let selector: u16 = $value;
+            let (base, limit, rights) = if $flat {
+                (0, u32::MAX, $access | 0xc000)
+            } else {
+                (usize::from(selector) << 4, 0xffff, $access)
+            };
             write!(VmcsGuest16::$selector, selector);
-            write!(VmcsGuestNW::$base, usize::from(selector) << 4);
-            write!(VmcsGuest32::$limit, 0xffff);
-            write!(VmcsGuest32::$rights, $access);
+            write!(VmcsGuestNW::$base, base);
+            write!(VmcsGuest32::$limit, limit);
+            write!(VmcsGuest32::$rights, rights);
         }};
     }
 
@@ -344,26 +352,27 @@ unsafe fn configure(
         return Err(SetupError::Control);
     }
 
-    segment!(CS_SELECTOR, CS_BASE, CS_LIMIT, CS_ACCESS_RIGHTS, 0x9b, selectors[0]);
-    segment!(SS_SELECTOR, SS_BASE, SS_LIMIT, SS_ACCESS_RIGHTS, 0x93, selectors[5]);
-    segment!(DS_SELECTOR, DS_BASE, DS_LIMIT, DS_ACCESS_RIGHTS, 0x93, selectors[1]);
-    segment!(ES_SELECTOR, ES_BASE, ES_LIMIT, ES_ACCESS_RIGHTS, 0x93, selectors[2]);
-    segment!(FS_SELECTOR, FS_BASE, FS_LIMIT, FS_ACCESS_RIGHTS, 0x93, selectors[3]);
-    segment!(GS_SELECTOR, GS_BASE, GS_LIMIT, GS_ACCESS_RIGHTS, 0x93, selectors[4]);
-    segment!(TR_SELECTOR, TR_BASE, TR_LIMIT, TR_ACCESS_RIGHTS, 0x8b, 0);
+    segment!(CS_SELECTOR, CS_BASE, CS_LIMIT, CS_ACCESS_RIGHTS, 0x9b, selectors[0], protected32);
+    segment!(SS_SELECTOR, SS_BASE, SS_LIMIT, SS_ACCESS_RIGHTS, 0x93, selectors[5], protected32);
+    segment!(DS_SELECTOR, DS_BASE, DS_LIMIT, DS_ACCESS_RIGHTS, 0x93, selectors[1], protected32);
+    segment!(ES_SELECTOR, ES_BASE, ES_LIMIT, ES_ACCESS_RIGHTS, 0x93, selectors[2], protected32);
+    segment!(FS_SELECTOR, FS_BASE, FS_LIMIT, FS_ACCESS_RIGHTS, 0x93, selectors[3], protected32);
+    segment!(GS_SELECTOR, GS_BASE, GS_LIMIT, GS_ACCESS_RIGHTS, 0x93, selectors[4], protected32);
+    segment!(TR_SELECTOR, TR_BASE, TR_LIMIT, TR_ACCESS_RIGHTS, 0x8b, 0, false);
     segment!(
         LDTR_SELECTOR,
         LDTR_BASE,
         LDTR_LIMIT,
         LDTR_ACCESS_RIGHTS,
         0x82,
-        0
+        0,
+        false
     );
     // SAFETY: setup executes on a bound CPU with VMX and PAT enabled.
     let (cr0, cr4, pat) = unsafe { (read_msr(0x486), read_msr(0x488), read_msr(0x277)) };
     write!(
         VmcsGuestNW::CR0,
-        ((cr0 | 0x10) & !((1 << 0) | (1 << 31))) as usize
+        (((cr0 | 0x10) & !((1 << 0) | (1 << 31))) | u64::from(protected32)) as usize
     );
     write!(VmcsGuestNW::CR4, cr4 as usize);
     write!(VmcsGuestNW::RSP, regs.general[6] as usize);

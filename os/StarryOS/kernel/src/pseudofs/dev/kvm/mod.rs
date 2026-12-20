@@ -121,7 +121,7 @@ impl FpuState {
     }
 }
 
-fn sregs(selectors: Option<[u16; 6]>) -> [u64; 39] {
+fn sregs(selectors: Option<[u16; 6]>, protected32: bool) -> [u64; 39] {
     let mut regs = [0; 39];
     // Segment base, limit+selector+type+present, then remaining flags.
     for i in 0..8 {
@@ -138,8 +138,13 @@ fn sregs(selectors: Option<[u16; 6]>) -> [u64; 39] {
     }
     if let Some(selectors) = selectors {
         for (index, selector) in selectors.into_iter().enumerate() {
-            regs[index * 3] = u64::from(selector) << 4;
             regs[index * 3 + 1] |= u64::from(selector) << 32;
+            if protected32 {
+                regs[index * 3 + 1] |= u64::from(u32::MAX);
+                regs[index * 3 + 2] |= (1 << 8) | (1 << 32); // D/B and G.
+            } else {
+                regs[index * 3] = u64::from(selector) << 4;
+            }
         }
     } else {
         regs[0] = 0xffff_0000;
@@ -147,7 +152,7 @@ fn sregs(selectors: Option<[u16; 6]>) -> [u64; 39] {
     }
     regs[25] = 0xffff; // GDTR limit
     regs[27] = 0xffff; // IDTR limit
-    regs[28] = 0x6000_0010; // CR0 at x86 reset
+    regs[28] = 0x6000_0010 | u64::from(protected32); // CR0 reset bits and PE.
     regs
 }
 
@@ -175,6 +180,7 @@ struct CpuState {
     regs: Registers,
     pending_io_read: bool,
     selectors: Option<[u16; 6]>,
+    protected32: bool,
     lapic: Option<Lapic>,
     cpuid: Cpuid,
     msrs: Msrs,
@@ -365,6 +371,7 @@ impl Vm {
                     },
                     pending_io_read: false,
                     selectors: None,
+                    protected32: false,
                     cpuid: Cpuid::new(),
                     msrs: Msrs::new(),
                     lapic: state.irqchip.as_ref().map(Lapic::new).transpose()?,
@@ -404,9 +411,15 @@ impl Cpu {
             )
         };
         let selectors = state.selectors.ok_or(Errno::EOPNOTSUPP)?;
-        let rip = usize::from(u16::try_from(state.regs.rip).map_err(|_| Errno::EOPNOTSUPP)?);
-        let instruction = (usize::from(selectors[0]) << 4) + rip;
-        if instruction >= ram.size {
+        let (instruction, cs_limit) = if state.protected32 {
+            (state.regs.rip as usize, u32::MAX as usize)
+        } else {
+            let rip = usize::from(u16::try_from(state.regs.rip).map_err(|_| Errno::EOPNOTSUPP)?);
+            let base = usize::from(selectors[0]) << 4;
+            (base + rip, base + usize::from(u16::MAX))
+        };
+        // The prototype's EPT contains one leaf table starting at GPA zero.
+        if instruction >= ram.size || instruction >= 512 * PAGE_SIZE_4K {
             return Err(Errno::EOPNOTSUPP.into());
         }
         let pin = current
@@ -428,8 +441,14 @@ impl Cpu {
         let mut page = GlobalPage::alloc()?;
         page.as_slice_mut().copy_from_slice(&bytes);
         let start = instruction - gpa;
-        let end = (start + (usize::from(u16::MAX) + 1 - rip)).min(PAGE_SIZE_4K);
-        let pages = smoke_data_pages(&bytes[start..end], selectors, state.regs.general[6])?;
+        let end = (cs_limit + 1 - gpa).min(PAGE_SIZE_4K);
+        let code = &bytes[start..end];
+        let pages = if state.protected32 {
+            validate_protected32_code(code)?;
+            Vec::new()
+        } else {
+            smoke_data_pages(code, selectors, state.regs.general[6])?
+        };
         let mut data = Vec::with_capacity(pages.len());
         for access in pages {
             if access.gpa == gpa && !access.writable {
@@ -457,6 +476,7 @@ impl Cpu {
                 gpa,
                 &state.regs,
                 state.selectors.expect("selectors validated"),
+                state.protected32,
                 &pin,
                 &data,
             )?;
@@ -527,6 +547,22 @@ impl Cpu {
     }
 }
 
+// In flat protected mode the default operand size is 32 bits. Keep a
+// separate decoder so the bounded real-mode memory rules cannot be applied
+// to an instruction with different address or operand sizes.
+fn validate_protected32_code(mut code: &[u8]) -> StarryResult {
+    for _ in 0..32 {
+        code = match code {
+            [0xf4, ..] => return Ok(()),
+            [0xb0 | 0xe4 | 0xe6, _, rest @ ..] => rest,
+            [0xb8..=0xbf, _, _, _, _, rest @ ..] => rest,
+            [0xec | 0xee, rest @ ..] => rest,
+            _ => break,
+        };
+    }
+    Err(Errno::EOPNOTSUPP.into())
+}
+
 struct DataPage {
     gpa: usize,
     writable: bool,
@@ -574,9 +610,13 @@ fn smoke_data_pages(
                 rest
             }
             [0xb8..=0xbf, _, _, rest @ ..] => rest,
-            // Compare two registers or move into a register other than SP.
             [0x39 | 0x3b, 0xc0..=0xff, rest @ ..] => rest,
-            [0x89, mod_rm @ 0xc0..=0xff, rest @ ..] if mod_rm & 7 != 4 => rest,
+            // Direct register operands only. Arithmetic must not alter SP,
+            // since the validator tracks the stack addresses independently.
+            [0x31 | 0x89, mod_rm @ 0xc0..=0xff, rest @ ..]
+            | [0x81, mod_rm @ 0xc0..=0xff, _, _, rest @ ..]
+            | [0x83, mod_rm @ 0xc0..=0xff, _, rest @ ..]
+                if mod_rm & 7 != 4 => rest,
             // MOV from DS/SS into a GPR other than SP, or MOV a GPR into ES.
             [0x8c, 0xd0..=0xd3 | 0xd5..=0xd7 | 0xd8..=0xdb | 0xdd..=0xdf, rest @ ..]
             | [0x8e, 0xc0..=0xc7, rest @ ..] => rest,
@@ -732,8 +772,11 @@ impl FileLike for Endpoint {
                         Ok(0)
                     }
                     GET_SREGS => {
-                        let selectors = cpu.state.lock().selectors;
-                        vm_write_slice(current, arg as *mut u64, &sregs(selectors))?;
+                        let snapshot = {
+                            let state = cpu.state.lock();
+                            sregs(state.selectors, state.protected32)
+                        };
+                        vm_write_slice(current, arg as *mut u64, &snapshot)?;
                         Ok(0)
                     }
                     SET_SREGS => {
@@ -741,10 +784,15 @@ impl FileLike for Endpoint {
                         let selectors = core::array::from_fn(|index| {
                             (regs[index * 3 + 1] >> 32) as u16
                         });
-                        if regs != sregs(Some(selectors)) {
+                        let protected32 = regs[28] & 1 != 0;
+                        if regs != sregs(Some(selectors), protected32)
+                            || (protected32 && selectors != [8, 16, 16, 16, 16, 16])
+                        {
                             return Err(Errno::EOPNOTSUPP.into());
                         }
-                        cpu.state.lock().selectors = Some(selectors);
+                        let mut state = cpu.state.lock();
+                        state.selectors = Some(selectors);
+                        state.protected32 = protected32;
                         Ok(0)
                     }
                     GET_MSRS => {
